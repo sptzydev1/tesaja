@@ -6,10 +6,11 @@ end
 
 local Players = game:GetService("Players")
 local Workspace = game:GetService("Workspace")
-local HttpService = game:GetService("HttpService")
+local CoreGui = game:GetService("CoreGui")
 local MarketplaceService = game:GetService("MarketplaceService")
 local AssetService = game:GetService("AssetService")
 local PhysicsService = game:GetService("PhysicsService")
+local TweenService = game:GetService("TweenService")
 local ScriptEditorService
 pcall(function()
     ScriptEditorService = game:GetService("ScriptEditorService")
@@ -36,6 +37,7 @@ local OUTPUT_DIRS = {
     "RBXM_Generator",
     "workspace",
     "Workspace",
+    ".",
 }
 
 local function normPath(p)
@@ -119,13 +121,9 @@ local function nextFilePath(baseName, dir, ext)
     return path
 end
 
-local EXACT_SOURCE_ONLY = true
-
 local SourceBridge = (function()
     local B = {}
     local CFG = {
-        UseGC = false,
-        UseUpvalues = false,
         UseGuiProviders = true,
         UseDataModelScan = true,
         UseLinkedText = true,
@@ -136,7 +134,6 @@ local SourceBridge = (function()
         AllowStitchedLines = true,
         AllowUnverifiedLineStitch = false,
         MaxSourceBytes = 8 * 1024 * 1024,
-        KeyedScanMax = 8000,
         GuiMaxNodes = 80000,
         GuiTimeBudget = 3,
         DmMaxNodes = 150000,
@@ -286,13 +283,6 @@ local SourceBridge = (function()
         return (Session.nameCount[scr.Name] or 0) <= 1
     end
 
-    local function pathIsUnique(scr)
-        ensureUniverse()
-        local ok, f = pcall(function() return scr:GetFullName():lower() end)
-        if not ok then return false end
-        return (Session.pathCount[f] or 0) <= 1
-    end
-
     local function providerEditorService(scr, info)
         if not ScriptEditorService then
             info.ses = "NOT AVAILABLE"
@@ -341,11 +331,7 @@ local SourceBridge = (function()
             info.prop = "FOUND"
             return text, "SOURCE"
         end
-        if ok and type(text) == "string" then
-            info.prop = "NOT AVAILABLE (kosong / tidak terbaca)"
-        else
-            info.prop = "NOT AVAILABLE"
-        end
+        info.prop = "NOT AVAILABLE"
         return nil
     end
 
@@ -433,22 +419,12 @@ local SourceBridge = (function()
                 if rich then
                     local okC, content = pcall(function() return node.ContentText end)
                     if okC and type(content) == "string" then
-                        text, how = content, cls .. ".ContentText (RichText)"
+                        text, how = content, cls .. ".ContentText"
                     else
-                        text, how = stripRichText(raw), cls .. ".Text (RichText dibersihkan)"
+                        text, how = stripRichText(raw), cls .. ".Text"
                     end
                 else
                     text, how = raw, cls .. ".Text"
-                end
-            end
-        end
-        if (text == nil or #text == 0) then
-            local okA, attrs = pcall(function() return node:GetAttributes() end)
-            if okA and type(attrs) == "table" then
-                for key, value in pairs(attrs) do
-                    if sourceNames[tostring(key):lower()] and type(value) == "string" and #value > 0 then
-                        return value, cls .. ".Attribute:" .. tostring(key)
-                    end
                 end
             end
         end
@@ -480,10 +456,10 @@ local SourceBridge = (function()
 
     local function providerLinkedText(scr, info)
         if not CFG.UseLinkedText then info.link = "DISABLED"; return nil end
-        local cands, visited = gatherLinked(scr)
+        local cands = gatherLinked(scr)
         info.linkNodes = #cands
         if #cands == 0 then
-            info.link = string.format("NOT FOUND (tidak ada TextBox/StringValue di dalam script; %d node dicek)", visited)
+            info.link = "NOT FOUND"
             return nil
         end
         local byRank, ranks = {}, {}
@@ -492,414 +468,26 @@ local SourceBridge = (function()
             table.insert(byRank[c.rank], c.node)
         end
         table.sort(ranks)
-        local notes = {}
         for _, rank in ipairs(ranks) do
             local first, firstHow, firstNode
-            local conflict, emptyN = false, 0
+            local conflict = false
             for _, node in ipairs(byRank[rank]) do
                 local text, how = readTextCarrier(node)
-                if type(text) == "string" then
-                    if #text == 0 then
-                        emptyN += 1
-                    elseif plausibleSource(text, false) then
-                        if not first then
-                            first, firstHow, firstNode = text, how, node
-                        elseif first ~= text then
-                            conflict = true
-                        end
-                    else
-                        notes[#notes + 1] = node.Name .. ": teks tidak valid sebagai source"
+                if type(text) == "string" and #text > 0 and plausibleSource(text, false) then
+                    if not first then
+                        first, firstHow, firstNode = text, how, node
+                    elseif first ~= text then
+                        conflict = true
                     end
                 end
             end
             if first and not conflict then
                 info.link = string.format("FOUND (%s, %s, %d byte)", firstNode.Name, firstHow, #first)
                 return first, "LINKED_TEXT"
-            elseif conflict then
-                notes[#notes + 1] = "AMBIGUOUS: beberapa node peringkat sama berisi teks berbeda"
-            elseif emptyN > 0 then
-                notes[#notes + 1] = string.format("%d node kosong (script belum pernah dibuka di editor?)", emptyN)
             end
         end
-        info.link = "NOT FOUND (" .. #cands .. " node teks: " .. table.concat(notes, "; "):sub(1, 140) .. ")"
+        info.link = "NOT FOUND"
         return nil
-    end
-
-    local function recVisible(rec)
-        if rec.vis == nil then
-            local vis = true
-            local cur = rec.node
-            for _ = 1, 40 do
-                if not cur then break end
-                local ok, hidden = pcall(function()
-                    if cur:IsA("GuiObject") then return cur.Visible == false end
-                    if cur:IsA("LayerCollector") then return cur.Enabled == false end
-                    return false
-                end)
-                if ok and hidden then vis = false; break end
-                cur = cur.Parent
-            end
-            rec.vis = vis
-        end
-        return rec.vis
-    end
-
-    local function normalizeTitle(text, rich)
-        local s = rich and stripRichText(text) or text
-        s = s:gsub("^%s+", "")
-        s = s:gsub("%s+$", "")
-        s = s:gsub("%s*%*$", "")
-        return s
-    end
-
-    local function buildGuiSnapshot()
-        local S = Session
-        if S.gui then return S.gui end
-        local snap = {
-            nodes = {}, tb = 0, tl = 0, rich = 0, byParent = {},
-            titleIndex = {}, stitchFail = {}, truncated = false,
-        }
-        S.gui = snap
-        local roots, seenRoot = {}, {}
-        local function addRoot(r)
-            if r and not seenRoot[r] then seenRoot[r] = true; roots[#roots + 1] = r end
-        end
-        pcall(function()
-            local lp = Players.LocalPlayer
-            if lp then addRoot(lp:FindFirstChild("PlayerGui")) end
-        end)
-        local t0, n, stop = os.clock(), 0, false
-        for _, root in ipairs(roots) do
-            if stop then break end
-            local ok, desc = pcall(function() return root:GetDescendants() end)
-            if ok then
-                for _, node in ipairs(desc) do
-                    n += 1
-                    if n > CFG.GuiMaxNodes then snap.truncated = true; stop = true; break end
-                    if n % 3000 == 0 then
-                        if os.clock() - t0 > CFG.GuiTimeBudget then snap.truncated = true; stop = true; break end
-                        task.wait()
-                    end
-                    local cls = node.ClassName
-                    if cls == "TextBox" or cls == "TextLabel" or cls == "TextButton" then
-                        local skip = false
-                        if generatorGui then
-                            local okd, inside = pcall(function() return node:IsDescendantOf(generatorGui) end)
-                            skip = okd and inside
-                        end
-                        if not skip then
-                            local okT, text = pcall(function() return node.Text end)
-                            if okT and type(text) == "string" then
-                                local rich = false
-                                pcall(function() rich = node.RichText == true end)
-                                local rec = {node = node, text = text, rich = rich, class = cls}
-                                snap.nodes[#snap.nodes + 1] = rec
-                                if cls == "TextBox" then snap.tb += 1 else snap.tl += 1 end
-                                if rich then snap.rich += 1 end
-                                local p = node.Parent
-                                if p then
-                                    local l = snap.byParent[p]
-                                    if not l then l = {}; snap.byParent[p] = l end
-                                    l[#l + 1] = rec
-                                end
-                                if #text > 0 and #text <= 160 and not text:find("\n", 1, true) then
-                                    local key = normalizeTitle(text, rich):lower()
-                                    if key ~= "" then
-                                        local tl = snap.titleIndex[key]
-                                        if not tl then tl = {}; snap.titleIndex[key] = tl end
-                                        tl[#tl + 1] = rec
-                                    end
-                                end
-                            end
-                        end
-                    end
-                end
-            end
-        end
-        return snap
-    end
-
-    local function parseGutter(text)
-        if type(text) ~= "string" or #text < 3 then return nil end
-        local expect = 1
-        for line in (text .. "\n"):gmatch("([^\n]*)\n") do
-            local n = line:match("^%s*(%d+)%s*$")
-            if n then
-                if tonumber(n) ~= expect then return nil end
-                expect += 1
-            elseif line ~= "" or expect == 1 then
-                return nil
-            end
-        end
-        if expect - 1 >= 2 then return expect - 1 end
-        return nil
-    end
-
-    local function findGutterNear(snap, parent)
-        local holders = {parent, parent and parent.Parent}
-        for _, h in ipairs(holders) do
-            local list = h and snap.byParent[h]
-            if list then
-                for _, r in ipairs(list) do
-                    local n = parseGutter(r.text)
-                    if n then return n end
-                end
-            end
-        end
-        return nil
-    end
-
-    local function canvasProof(parent, rowCount, rowH)
-        local cur = parent
-        for _ = 1, 6 do
-            if not cur then break end
-            if cur.ClassName == "ScrollingFrame" then
-                local ok, cy = pcall(function() return cur.CanvasSize.Y.Offset end)
-                if ok and rowH > 0 and cy > 0 then
-                    return cy <= rowH * (rowCount + 3)
-                end
-            end
-            cur = cur.Parent
-        end
-        return false
-    end
-
-    local function stitchLines(parent, recs, snap)
-        local rows = {}
-        for _, r in ipairs(recs) do
-            if r.class ~= "TextBox" and not r.text:find("\n", 1, true) then
-                local ok, pos = pcall(function() return r.node.AbsolutePosition end)
-                if ok and pos then
-                    rows[#rows + 1] = {
-                        rec = r, y = pos.Y, x = pos.X,
-                        text = r.rich and stripRichText(r.text) or r.text,
-                    }
-                end
-            end
-        end
-        if #rows < 3 then return nil, "FEW_ROWS" end
-        table.sort(rows, function(a, b)
-            if a.y ~= b.y then return a.y < b.y end
-            return a.x < b.x
-        end)
-        local groups = {}
-        for _, r in ipairs(rows) do
-            local g = groups[#groups]
-            if g and math.abs(g.y - r.y) <= 1 then
-                g.items[#g.items + 1] = r
-            else
-                groups[#groups + 1] = {y = r.y, items = {r}}
-            end
-        end
-        local twoCol = 0
-        for _, g in ipairs(groups) do
-            if #g.items >= 2 and g.items[1].text:match("^%s*%d+%s*$") then twoCol += 1 end
-        end
-        local deltas = {}
-        for i = 2, #groups do deltas[#deltas + 1] = groups[i].y - groups[i - 1].y end
-        table.sort(deltas)
-        local rowH = deltas[math.max(1, math.floor(#deltas / 2))] or 0
-        local lines, proof = {}, nil
-        if twoCol >= math.ceil(#groups * 0.6) then
-            for i, g in ipairs(groups) do
-                local num = g.items[1].text:match("^%s*(%d+)%s*$")
-                if not num or tonumber(num) ~= i then return nil, "GUTTER_NOT_CONTIGUOUS" end
-                if #g.items > 2 then return nil, "TOKEN_ROWS" end
-                lines[i] = g.items[2] and g.items[2].text or ""
-            end
-            if canvasProof(parent, #groups, rowH) then proof = "CANVAS" end
-        else
-            for i, g in ipairs(groups) do
-                if #g.items ~= 1 then return nil, "TOKEN_ROWS" end
-                lines[i] = g.items[1].text
-            end
-            local n = findGutterNear(snap, parent)
-            if n and n == #groups then
-                proof = "GUTTER_COUNT"
-            elseif canvasProof(parent, #groups, rowH) then
-                proof = "CANVAS"
-            end
-        end
-        if not proof and not CFG.AllowUnverifiedLineStitch then
-            return nil, "UNPROVEN_COMPLETE (kemungkinan hanya baris yang terlihat)"
-        end
-        return table.concat(lines, "\n"), {
-            mode = twoCol >= math.ceil(#groups * 0.6) and "GUTTER_ROW" or "PLAIN_ROWS",
-            lines = #lines,
-            proof = proof or "NONE",
-        }
-    end
-
-    local function areaOf(node)
-        local a = 0
-        pcall(function()
-            local s = node.AbsoluteSize
-            a = math.max(0, s.X) * math.max(0, s.Y)
-        end)
-        return a
-    end
-
-    local function getBuffers(snap)
-        if snap.buffers then return snap.buffers end
-        local list = {}
-        snap.buffers = list
-        for _, rec in ipairs(snap.nodes) do
-            if #list >= 200 then break end
-            local text = rec.text
-            local lines = 0
-            if #text >= 2 then
-                for _ in text:gmatch("\n") do
-                    lines += 1
-                    if lines >= 3 then break end
-                end
-            end
-            if (rec.class == "TextBox" and #text >= 1) or lines >= 2 or #text >= 300 then
-                local plain = rec.rich and stripRichText(text) or text
-                if plausibleSource(plain, true) and not parseGutter(plain) then
-                    list[#list + 1] = {
-                        rec = rec, node = rec.node, plain = plain, len = #plain,
-                        area = areaOf(rec.node),
-                        kind = rec.rich and "EDITOR_RICHTEXT"
-                            or (rec.class == "TextBox" and "EDITOR_TEXTBOX" or "EDITOR_LABEL"),
-                    }
-                end
-            end
-        end
-        if CFG.AllowStitchedLines then
-            local attempts = 0
-            for parent, recs in pairs(snap.byParent) do
-                if #recs >= 3 and #recs <= 6000 and attempts < 300 then
-                    attempts += 1
-                    local ok, text, meta = pcall(stitchLines, parent, recs, snap)
-                    if ok and type(text) == "string" then
-                        list[#list + 1] = {
-                            rec = recs[1], node = parent, plain = text, len = #text,
-                            area = areaOf(parent), kind = "EDITOR_LINES", stitched = true, meta = meta,
-                        }
-                    else
-                        local reason = ok and tostring(meta) or tostring(text)
-                        if reason ~= "FEW_ROWS" and #snap.stitchFail < 30 then
-                            snap.stitchFail[#snap.stitchFail + 1] = reason
-                        end
-                    end
-                end
-            end
-        end
-        return list
-    end
-
-    local function lookupTitles(snap, scr)
-        local keys = {}
-        local okf, full = pcall(function() return scr:GetFullName():lower() end)
-        if okf then
-            keys[#keys + 1] = full
-            keys[#keys + 1] = "game." .. full
-        end
-        if nameIsUnique(scr) then
-            local n = scr.Name:lower()
-            keys[#keys + 1] = n
-            keys[#keys + 1] = n .. ".lua"
-            keys[#keys + 1] = n .. ".luau"
-        end
-        local out, seen = {}, {}
-        for _, k in ipairs(keys) do
-            local list = snap.titleIndex[k]
-            if list then
-                for _, r in ipairs(list) do
-                    if not seen[r] and recVisible(r) then
-                        seen[r] = true
-                        out[#out + 1] = r
-                    end
-                end
-            end
-        end
-        return out
-    end
-
-    local paneSizeCache = setmetatable({}, {__mode = "k"})
-    local function paneSize(a)
-        local c = paneSizeCache[a]
-        if c == nil then
-            local ok, d = pcall(function() return #a:GetDescendants() end)
-            c = ok and d or math.huge
-            paneSizeCache[a] = c
-        end
-        return c
-    end
-
-    local function commonLevel(bufNode, titleNode)
-        local a = bufNode.Parent
-        for lvl = 1, CFG.TitleMaxLevel do
-            if not a then return nil end
-            local ok, inside = pcall(function() return titleNode:IsDescendantOf(a) end)
-            if ok and inside then
-                if paneSize(a) <= CFG.TitlePaneMaxNodes then return lvl, a end
-                return nil
-            end
-            a = a.Parent
-        end
-        return nil
-    end
-
-    local function tabStripAmbiguous(snap, titleRec)
-        ensureUniverse()
-        local p = titleRec.node.Parent
-        local gp = p and p.Parent
-        local ourKey = normalizeTitle(titleRec.text, titleRec.rich):lower()
-        for key, list in pairs(snap.titleIndex) do
-            if key ~= ourKey and Session.universeLower[key] then
-                for _, r in ipairs(list) do
-                    local rp = r.node.Parent
-                    if (rp == p or (gp and rp and rp.Parent == gp)) and recVisible(r) then
-                        return true
-                    end
-                end
-            end
-        end
-        return false
-    end
-
-    local function providerGui(scr, info)
-        if not CFG.UseGuiProviders then info.open = "DISABLED"; return nil end
-        local snap = buildGuiSnapshot()
-        local bufs = getBuffers(snap)
-        info.tb, info.tl, info.rich = snap.tb, snap.tl, snap.rich > 0
-        if #bufs == 0 then
-            info.open = "NOT FOUND (tidak ada buffer editor)"
-            return nil
-        end
-        local titles = lookupTitles(snap, scr)
-        if #titles == 0 then
-            info.open = string.format("NOT FOUND (buffer=%d, judul untuk '%s' tidak terlihat)", #bufs, scr.Name)
-            return nil
-        end
-        local bestLevel, bestBuf, bestTitle, ambiguous = math.huge, nil, nil, false
-        for _, t in ipairs(titles) do
-            for _, b in ipairs(bufs) do
-                local lvl = commonLevel(b.node, t.node)
-                if lvl then
-                    if lvl < bestLevel then
-                        bestLevel, bestBuf, bestTitle, ambiguous = lvl, b, t, false
-                    elseif lvl == bestLevel and b.plain ~= bestBuf.plain then
-                        ambiguous = true
-                    end
-                end
-            end
-        end
-        if not bestBuf then
-            info.open = "NOT FOUND (judul ada, tapi tidak satu pane dengan buffer)"
-            return nil
-        end
-        if ambiguous then
-            info.open = "AMBIGUOUS (beberapa buffer berbeda pada level sama)"
-            return nil
-        end
-        if tabStripAmbiguous(snap, bestTitle) then
-            info.open = "AMBIGUOUS (banyak tab script; gunakan tombol CAPTURE)"
-            return nil
-        end
-        info.open = string.format("FOUND (%s, level %d)", bestBuf.kind, bestLevel)
-        return bestBuf.plain, bestBuf.kind
     end
 
     local function buildDmIndex()
@@ -958,7 +546,6 @@ local SourceBridge = (function()
         {"STORE", providerStore},
         {"LINKED_TEXT", providerLinkedText},
         {"STORAGE", providerStorage},
-        {"OPEN_EDITOR_GUI", providerGui},
         {"DATAMODEL", providerDataModel},
     }
 
@@ -980,9 +567,6 @@ local SourceBridge = (function()
             if ok and usableSource(text) then
                 text = rejectGeneratedFailure(text)
                 if text and not chosen then chosen, chosenKind = text, kind or p[1] end
-            elseif not ok then
-                info.errors = info.errors or {}
-                info.errors[#info.errors + 1] = p[1] .. ": " .. tostring(text):sub(1, 80)
             end
         end
         if chosen then
@@ -1028,7 +612,7 @@ local SourceBridge = (function()
 
     function B.prefetch(root, progress)
         local scripts, skipped = B.collectScripts(root)
-        local stats = {total = #scripts, exact = 0, decompiled = 0, unavailable = 0, kinds = {}, internal = skipped}
+        local stats = {total = #scripts, exact = 0, unavailable = 0, kinds = {}, internal = skipped}
         local missing = {}
         for i, s in ipairs(scripts) do
             local text, kind = readBest(s, false)
@@ -1046,752 +630,10 @@ local SourceBridge = (function()
         return stats, missing
     end
 
-    function B.dumpTree(scr, add)
-        add("")
-        add("[SourceDebug:TREE] isi script (tanpa konten):")
-        local count = 0
-        local function walk(node, depth)
-            if count >= CFG.TreeMaxNodes then return end
-            count += 1
-            local cls = node.ClassName
-            local line = string.rep("  ", depth) .. "- [" .. cls .. "] " .. node.Name
-            if cls == "TextBox" or cls == "TextLabel" or cls == "TextButton" then
-                local rich, t, c = false, nil, nil
-                pcall(function() rich = node.RichText == true end)
-                pcall(function() t = node.Text end)
-                pcall(function() c = node.ContentText end)
-                local nl = 0
-                if type(t) == "string" then nl = select(2, t:gsub("\n", "\n")) end
-                line = line .. string.format("  Text=%s Content=%s RichText=%s newline=%d",
-                    type(t) == "string" and (#t .. "B") or "?",
-                    type(c) == "string" and (#c .. "B") or "?",
-                    tostring(rich), nl)
-            elseif cls == "StringValue" then
-                local v
-                pcall(function() v = node.Value end)
-                line = line .. "  Value=" .. (type(v) == "string" and (#v .. "B") or "?")
-            end
-            local okA, attrs = pcall(function() return node:GetAttributes() end)
-            if okA and type(attrs) == "table" then
-                local names = {}
-                for k, v in pairs(attrs) do
-                    if #names < 6 then
-                        names[#names + 1] = tostring(k) .. (type(v) == "string" and ("(" .. #v .. "B)") or "")
-                    end
-                end
-                if #names > 0 then line = line .. "  attrs=" .. table.concat(names, ",") end
-            end
-            add(line)
-            if depth < 3 then
-                local okc, ch = pcall(function() return node:GetChildren() end)
-                if okc then
-                    for _, c in ipairs(ch) do walk(c, depth + 1) end
-                end
-            end
-        end
-        local okc, ch = pcall(function() return scr:GetChildren() end)
-        if okc then
-            for _, c in ipairs(ch) do walk(c, 1) end
-        end
-        if count == 0 then add("  (script tidak punya child)") end
-    end
-
-    function B.resolveByText(text, root)
-        text = tostring(text or ""):gsub("^%s+", ""):gsub("%s+$", "")
-        if text == "" then return nil, "teks kosong" end
-        local scripts = B.collectScripts(root or game)
-        local lower = text:lower()
-        local exact = {}
-        for _, s in ipairs(scripts) do
-            local okf, full = pcall(function() return s:GetFullName():lower() end)
-            if okf and (full == lower or full == "game." .. lower) then return s end
-            if s.Name:lower() == lower then exact[#exact + 1] = s end
-        end
-        if #exact == 1 then return exact[1] end
-        if #exact > 1 then return nil, "nama '" .. text .. "' dipakai " .. #exact .. " script; ketik full path" end
-        return nil, "script '" .. text .. "' tidak ditemukan"
-    end
-
-    function B.capture(scr)
-        if not isLuaSource(scr) then return false, "Target bukan Script/LocalScript/ModuleScript." end
-        B.newSession()
-        local snap = buildGuiSnapshot()
-        local bufs = getBuffers(snap)
-        local vis = {}
-        for _, b in ipairs(bufs) do
-            if recVisible(b.rec) then vis[#vis + 1] = b end
-        end
-        if #vis == 0 then
-            return false, "Tidak ada buffer editor yang terlihat. Buka script di editor dulu."
-        end
-        table.sort(vis, function(a, b)
-            if a.area ~= b.area then return a.area > b.area end
-            return a.len > b.len
-        end)
-        local best, second = vis[1], vis[2]
-        if second and second.plain ~= best.plain and second.len >= 40 and second.area >= best.area * 0.8 then
-            return false, "Ambigu: ada lebih dari satu buffer editor terlihat dengan ukuran serupa. Tutup panel lain lalu ulangi."
-        end
-        captured[scr] = best.plain
-        return true, string.format("%s <- %s (%d byte)", scr:GetFullName(), best.kind, #best.plain)
-    end
-
     return B
 end)()
 
 local readBestScriptSource = SourceBridge.read
-local ENGINE_SOURCE = ...
-local engineExport = nil
-local engineLoading = false
-local cancelFlag = false
-
-local function findEngine()
-    return engineExport
-end
-
-local function loadEngine()
-    if type(engineExport) == "function" then return engineExport end
-    if engineLoading then return nil, "Engine sedang dimuat." end
-    if type(ENGINE_SOURCE) ~= "string" or ENGINE_SOURCE == "" then
-        return nil, "ENGINE_SOURCE kosong."
-    end
-    if type(localLoadstring) ~= "function" then
-        return nil, "loadstring tidak tersedia."
-    end
-    engineLoading = true
-    local okCompile, loader, compileErr = pcall(localLoadstring, ENGINE_SOURCE, "Embedded_RBXM_Serializer")
-    if not okCompile or type(loader) ~= "function" then
-        engineLoading = false
-        return nil, "Engine RBXM gagal di-compile: " .. tostring(compileErr or loader)
-    end
-    local okRun, result = pcall(loader)
-    if not okRun or type(result) ~= "function" then
-        engineLoading = false
-        return nil, "Engine RBXM gagal diinisialisasi: " .. tostring(result)
-    end
-    engineExport = result
-    engineLoading = false
-    return result
-end
-
-local PlaceKit = {}
-PlaceKit.YIELD_SLICE = 0.02
-PlaceKit.CATALOG = {
-    {"Workspace",           "Map, Terrain, Camera",                             false},
-    {"Players",             "Pengaturan Players",                               false},
-    {"Lighting",            "Cahaya, Sky, Atmosphere",                          false},
-    {"MaterialService",     "Material dan variant",                             false},
-    {"ReplicatedFirst",     "Dimuat paling awal",                               false},
-    {"ReplicatedStorage",   "Modul dan remote bersama",                         false},
-    {"ServerScriptService", "Script server",                                    true},
-    {"ServerStorage",       "Penyimpanan server",                               true},
-    {"StarterGui",          "GUI awal pemain",                                  false},
-    {"StarterPack",         "Tool awal pemain",                                 false},
-    {"StarterPlayer",       "StarterPlayerScripts dan StarterCharacterScripts", false},
-    {"Teams",               "Tim",                                              false},
-    {"SoundService",        "Suara dan efek audio",                             false},
-    {"Chat",                "Chat klasik",                                      false},
-    {"TextChatService",     "Chat baru",                                        false},
-    {"LocalizationService", "Tabel lokalisasi",                                 false},
-    {"TestService",         "Pengujian",                                        false},
-    {"VoiceChatService",    "Voice chat",                                       false},
-}
-PlaceKit.INTERNAL_PATTERNS = {"^SL_", "^SLVM", "^StudioLite", "^Studio_Lite"}
-local SCRIPT_CLASS = {Script = true, LocalScript = true, ModuleScript = true}
-local MIRROR_CLASS = {Folder = true, Model = true, Configuration = true}
-local SCAN_SKIP = {CoreGui = true, CorePackages = true, RobloxPluginGuiService = true, PluginGuiService = true}
-
-local function normName(s)
-    return (tostring(s):lower():gsub("[^%w]", ""))
-end
-
-function PlaceKit.isInternalName(name)
-    local n = tostring(name)
-    for _, pat in ipairs(PlaceKit.INTERNAL_PATTERNS) do
-        if n:find(pat) then return true end
-    end
-    return false
-end
-
-function PlaceKit.findServices()
-    local list = {}
-    for _, def in ipairs(PlaceKit.CATALOG) do
-        local ok, svc = pcall(function() return game:FindService(def[1]) end)
-        if not (ok and typeof(svc) == "Instance") then svc = nil end
-        if svc or def[3] == true then
-            list[#list + 1] = {
-                name = def[1], desc = def[2], serverSide = (def[3] == true),
-                instance = svc,
-                mirrors = {}, useMirror = false, mirrorOff = false, manualInst = nil,
-                kids = {}, excluded = {},
-                items = nil, scripts = nil,
-            }
-        end
-    end
-    return list
-end
-
-function PlaceKit.studioLiteContainer(className)
-    local key = (className == "ServerScriptService") and "sss" or "ss"
-    local okG, v = pcall(function() return _G[key] end)
-    if okG and typeof(v) == "Instance" then
-        local oka, alive = pcall(function() return v:IsDescendantOf(game) end)
-        if oka and alive then return v end
-    end
-    local okK, kids = pcall(function() return game:GetChildren() end)
-    if okK then
-        for _, ch in ipairs(kids) do
-            local okN, hit = pcall(function() return ch.Name == className and ch.ClassName ~= className end)
-            if okN and hit then return ch end
-        end
-    end
-    return nil
-end
-
-function PlaceKit.discoverMirrors(list)
-    local targets = {}
-    for _, e in ipairs(list) do
-        e.mirrors = {}
-        e.useMirror = false
-        if e.serverSide then targets[#targets + 1] = {key = normName(e.name), entry = e} end
-    end
-    if #targets == 0 then return end
-    local found = {}
-    local function consider(d)
-        local key = normName(d.Name)
-        for _, t in ipairs(targets) do
-            local exact = (key == t.key)
-            if exact or key:find(t.key, 1, true) then
-                local e = t.entry
-                local inside = false
-                if e.instance then
-                    local okI, r = pcall(function() return d:IsDescendantOf(e.instance) end)
-                    inside = okI and r == true
-                end
-                if not inside then
-                    local arr = found[e]
-                    if not arr then
-                        arr = {}
-                        found[e] = arr
-                    end
-                    arr[#arr + 1] = {inst = d, exact = exact}
-                end
-            end
-        end
-    end
-    local steps = 0
-    local okR, roots = pcall(function() return game:GetChildren() end)
-    if okR then
-        for _, root in ipairs(roots) do
-            if not SCAN_SKIP[root.ClassName] then
-                local okD, desc = pcall(function() return root:GetDescendants() end)
-                if okD then
-                    for i = 1, #desc do
-                        local d = desc[i]
-                        if MIRROR_CLASS[d.ClassName] then consider(d) end
-                        steps += 1
-                        if steps % 4000 == 0 then task.wait() end
-                    end
-                end
-            end
-        end
-    end
-    for _, t in ipairs(targets) do
-        local e = t.entry
-        local okS, cont = pcall(PlaceKit.studioLiteContainer, e.name)
-        if okS and cont then
-            local inside = false
-            if e.instance then
-                local okI, r = pcall(function() return cont:IsDescendantOf(e.instance) end)
-                inside = okI and r == true
-            end
-            if not inside then
-                local arr = found[e]
-                if not arr then
-                    arr = {}
-                    found[e] = arr
-                end
-                local dup = false
-                for _, x in ipairs(arr) do
-                    if x.inst == cont then
-                        x.exact = true
-                        dup = true
-                        break
-                    end
-                end
-                if not dup then arr[#arr + 1] = {inst = cont, exact = true} end
-            end
-        end
-    end
-    for _, t in ipairs(targets) do
-        local e = t.entry
-        local arr = found[e] or {}
-        for _, c in ipairs(arr) do
-            local okC, desc = pcall(function() return c.inst:GetDescendants() end)
-            c.count = (okC and type(desc) == "table") and #desc or 0
-            c.path = c.inst:GetFullName()
-        end
-        table.sort(arr, function(a, b)
-            if a.exact ~= b.exact then return a.exact end
-            return a.count > b.count
-        end)
-        local kept = {}
-        for _, c in ipairs(arr) do
-            if c.count > 0 then
-                local nested = false
-                for _, k in ipairs(kept) do
-                    local okI, r = pcall(function() return c.inst:IsDescendantOf(k.inst) end)
-                    if okI and r == true then
-                        nested = true
-                        break
-                    end
-                end
-                if not nested then kept[#kept + 1] = c end
-            end
-        end
-        e.mirrors = kept
-        e.useMirror = (#kept > 0) and (not e.mirrorOff)
-        if e.manualInst and not e.mirrorOff then
-            PlaceKit.setManual(e, e.manualInst)
-        end
-    end
-end
-
-function PlaceKit.resolvePath(text)
-    local cur = game
-    local steps = 0
-    for part in tostring(text):gmatch("[^%./\\]+") do
-        part = part:match("^%s*(.-)%s*$")
-        if part ~= "" and not (steps == 0 and part:lower() == "game") then
-            local nxt = nil
-            pcall(function() nxt = cur:FindFirstChild(part) end)
-            if not nxt then return nil, "tidak ketemu: " .. part end
-            cur = nxt
-        end
-        steps += 1
-    end
-    if cur == game then return nil, "path kosong" end
-    return cur
-end
-
-function PlaceKit.setManual(e, inst)
-    local okC, desc = pcall(function() return inst:GetDescendants() end)
-    local count = (okC and type(desc) == "table") and #desc or 0
-    e.manualInst = inst
-    e.mirrorOff = false
-    local kept = {{inst = inst, exact = true, count = count, path = inst:GetFullName(), manual = true}}
-    for _, c in ipairs(e.mirrors) do
-        if not c.manual and c.inst ~= inst then kept[#kept + 1] = c end
-    end
-    e.mirrors = kept
-    e.useMirror = true
-end
-
-function PlaceKit.recount(e)
-    local items, scripts = 0, 0
-    for _, k in ipairs(e.kids) do
-        if e.excluded[k.inst] ~= true then
-            items += k.n
-            scripts += k.scripts
-        end
-    end
-    e.items, e.scripts = items, scripts
-end
-
-function PlaceKit.scanEntry(e)
-    local kids = {}
-    local budget = 0
-    local function addFrom(container, fromMirror)
-        local okC, children = pcall(function() return container:GetChildren() end)
-        if not okC or type(children) ~= "table" then return end
-        for _, k in ipairs(children) do
-            local n, sc = 1, 0
-            local okD, desc = pcall(function() return k:GetDescendants() end)
-            if okD and type(desc) == "table" then
-                n += #desc
-                for i = 1, #desc do
-                    local d = desc[i]
-                    if SCRIPT_CLASS[d.ClassName] and not SourceBridge.isSLInternal(d) then sc += 1 end
-                end
-                budget += #desc
-            end
-            if SCRIPT_CLASS[k.ClassName] and not SourceBridge.isSLInternal(k) then sc += 1 end
-            kids[#kids + 1] = {inst = k, name = k.Name, class = k.ClassName, n = n, scripts = sc, mirror = fromMirror}
-            budget += 1
-            if budget >= 3000 then
-                budget = 0
-                task.wait()
-            end
-        end
-    end
-    if e.instance then addFrom(e.instance, false) end
-    if e.useMirror then
-        for _, m in ipairs(e.mirrors) do addFrom(m.inst, true) end
-    end
-    for _, k in ipairs(kids) do
-        if e.excluded[k.inst] == nil then
-            local isChar = false
-            if e.name == "Workspace" and k.class == "Model" then
-                local okP, pl = pcall(function() return Players:GetPlayerFromCharacter(k.inst) end)
-                isChar = (okP and pl ~= nil)
-            end
-            e.excluded[k.inst] = isChar or (k.class == "Player") or PlaceKit.isInternalName(k.name)
-        end
-    end
-    e.kids = kids
-    PlaceKit.recount(e)
-end
-
-function PlaceKit.setSourceMode(strict, bag, recovered)
-    pcall(function()
-        _G.CMR_readBestScriptSource = readBestScriptSource
-        _G.CMR_exactSourceOnly = (strict == true)
-        _G.CMR_blankUnreadable = (strict ~= true)
-        _G.CMR_decompileFallback = false
-        _G.CMR_unreadableScripts = bag
-        _G.CMR_recoveredScripts = recovered
-        _G.CMR_cancel = cancelFlag
-    end)
-end
-
-function PlaceKit.cancel()
-    cancelFlag = true
-    pcall(function() _G.CMR_cancel = true end)
-end
-
-function PlaceKit.buildIgnore(list)
-    local ignore, seen = {}, {}
-    local function add(inst)
-        if inst and not seen[inst] then
-            seen[inst] = true
-            ignore[#ignore + 1] = inst
-        end
-    end
-    for _, entry in ipairs(list) do
-        if entry.instance then
-            for _, inst in ipairs(SourceBridge.collectInternalRoots(entry.instance)) do add(inst) end
-        end
-        if entry.useMirror then
-            for _, m in ipairs(entry.mirrors) do
-                for _, inst in ipairs(SourceBridge.collectInternalRoots(m.inst)) do add(inst) end
-            end
-        end
-        for inst, ex in pairs(entry.excluded) do
-            if ex == true then add(inst) end
-        end
-    end
-    pcall(function()
-        for _, child in ipairs(Workspace:GetChildren()) do
-            local n = tostring(child.Name):lower()
-            if n == "rbxmworkspacegenerator" or n:find("flycamera", 1, true) then add(child) end
-        end
-    end)
-    return ignore
-end
-
-PlaceKit.mapName = nil
-PlaceKit.mapSource = nil
-local GENERIC_MAP_NAMES = {
-    ["ugc"] = true, ["game"] = true, ["place"] = true, ["baseplate"] = true,
-    ["untitled game"] = true, ["untitled"] = true, ["unnamed"] = true, ["roblox"] = true,
-}
-
-function PlaceKit.fetchMapName()
-    local cands = {}
-    local function add(src, n)
-        if type(n) ~= "string" then return end
-        local clean = PlaceKit.cleanName(n)
-        if clean ~= "" then cands[#cands + 1] = {name = n, clean = clean, src = src} end
-    end
-    pcall(function()
-        local info = MarketplaceService:GetProductInfo(game.PlaceId)
-        if type(info) == "table" then add("place", info.Name) end
-    end)
-    pcall(function() add("game", game.Name) end)
-    local pick
-    for _, c in ipairs(cands) do
-        if not GENERIC_MAP_NAMES[string.lower(c.clean)] then pick = c; break end
-    end
-    pick = pick or cands[1]
-    if pick then
-        PlaceKit.mapName = pick.name
-        PlaceKit.mapSource = pick.src
-    else
-        PlaceKit.mapName = "Place"
-        PlaceKit.mapSource = "bawaan"
-    end
-    return PlaceKit.mapName
-end
-
-function PlaceKit.getMapName()
-    return PlaceKit.mapName or PlaceKit.fetchMapName()
-end
-
-function PlaceKit.cleanName(text)
-    local s = tostring(text or "")
-    s = s:gsub("^%s+", ""):gsub("%s+$", "")
-    local lower = s:lower()
-    if lower:sub(-6) == ".rbxlx" then
-        s = s:sub(1, -7)
-    elseif lower:sub(-5) == ".rbxl" then
-        s = s:sub(1, -6)
-    end
-    s = s:gsub('[<>:"/\\|%?%*]', "_"):gsub("%c", "_")
-    s = s:gsub("^[%s%.]+", ""):gsub("[%s%.]+$", "")
-    local okLen, len = pcall(utf8.len, s)
-    if okLen and len and len > 80 then
-        local okOff, off = pcall(utf8.offset, s, 81)
-        if okOff and off then s = s:sub(1, off - 1) end
-    elseif not okLen or not len then
-        if #s > 80 then s = s:sub(1, 80) end
-    end
-    s = s:gsub("[%s%.]+$", "")
-    return s
-end
-
-function PlaceKit.resolveFileName(custom)
-    local s = PlaceKit.cleanName(custom)
-    if s == "" then s = PlaceKit.cleanName(PlaceKit.getMapName()) end
-    if s == "" then s = "Place" end
-    return s
-end
-
-function PlaceKit.export(selected, hooks)
-    cancelFlag = false
-    hooks = hooks or {}
-    local function isVirtual(e)
-        return e.useMirror == true and type(e.mirrors) == "table" and #e.mirrors > 0
-    end
-    local processing = {}
-    for _, e in ipairs(selected) do
-        if e.instance and not isVirtual(e) then processing[#processing + 1] = e end
-    end
-    for _, e in ipairs(selected) do
-        if isVirtual(e) then processing[#processing + 1] = e end
-    end
-    local count = #processing
-    if count == 0 then return false, "tidak ada service dipilih", {} end
-    if type(hooks.order) == "function" then pcall(hooks.order, processing) end
-
-    local S = {
-        fraction = 0, stage = "engine", title = "Memuat engine", detail = "",
-        row = nil, rowState = nil, rowFraction = 0,
-        items = 0, scripts = 0, unreadable = 0, recovered = 0, services = count, bytes = 0,
-    }
-    local lastPush = 0
-    local function push(force)
-        if type(hooks.update) ~= "function" then return end
-        local now = os.clock()
-        if force or now - lastPush >= 0.05 then
-            lastPush = now
-            pcall(hooks.update, S)
-        end
-    end
-    push(true)
-
-    local saver = findEngine()
-    local loadErr = nil
-    if type(saver) ~= "function" then
-        local loaded, err = loadEngine()
-        if loaded then
-            saver = loaded
-        else
-            loadErr = tostring(err or "engine tidak tersedia")
-        end
-    end
-
-    local dir = PREFERRED_OUTPUT_DIR
-    if not ensureOutputDir(dir) then dir = OUTPUT_DIR end
-    local baseName = PlaceKit.resolveFileName(hooks.fileName)
-    local path = nextFilePath(baseName, dir, ".rbxl")
-
-    local instances, virtualSpecs, idxOf, weights, sumW = {}, {}, {}, {}, 0
-    for i, entry in ipairs(processing) do
-        local w = (tonumber(entry.items) or 0) + 25
-        weights[i] = w
-        sumW += w
-        if isVirtual(entry) then
-            local children = {}
-            for _, k in ipairs(entry.kids) do
-                if entry.excluded[k.inst] ~= true then children[#children + 1] = k.inst end
-            end
-            virtualSpecs[#virtualSpecs + 1] = {Name = entry.name, ClassName = entry.name, Children = children, index = i}
-        else
-            instances[#instances + 1] = entry.instance
-            idxOf[entry.instance] = i
-        end
-    end
-
-    local SERVICES_SHARE, ENCODE_SHARE = 0.55, 0.35
-    local function baseFraction(i)
-        local acc = 0
-        for k = 1, i - 1 do acc += weights[k] end
-        return acc / sumW
-    end
-    local function svcFraction(i, sub)
-        return SERVICES_SHARE * (baseFraction(i) + (weights[i] / sumW) * sub)
-    end
-    local function indexFor(root)
-        local i = idxOf[root]
-        if i then return i end
-        for _, spec in ipairs(virtualSpecs) do
-            if spec.Node == root then
-                idxOf[root] = spec.index
-                return spec.index
-            end
-        end
-        return nil
-    end
-
-    local unreadable, recovered = {}, {}
-    SourceBridge.newSession()
-    local ignore = PlaceKit.buildIgnore(processing)
-    local currentIdx, baseCount = 0, 0
-
-    local function onProgress(info)
-        local ph = info.phase
-        if ph == "collect" then
-            local i = indexFor(info.root)
-            if not i then return end
-            local entry = processing[i]
-            if info.state == "start" then
-                currentIdx = i
-                baseCount = info.count or 0
-                S.stage = "services"
-                S.row, S.rowState, S.rowFraction = i, "script", 0
-                S.title = "Membaca script " .. entry.name
-                S.detail = "Service " .. i .. " dari " .. count
-                S.fraction = svcFraction(i, 0)
-                push(true)
-                local roots = {}
-                if entry.instance then roots[#roots + 1] = entry.instance end
-                if isVirtual(entry) then
-                    for _, m in ipairs(entry.mirrors) do roots[#roots + 1] = m.inst end
-                end
-                for ti, root in ipairs(roots) do
-                    local okP, stats = pcall(SourceBridge.prefetch, root, function(done, total, note)
-                        local part = (total > 0) and (done / total) or 1
-                        local sub = ((ti - 1) + part) / #roots
-                        S.rowFraction = 0.25 * sub
-                        S.fraction = svcFraction(i, 0.25 * sub)
-                        if note then S.detail = note end
-                        push(note ~= nil)
-                    end)
-                    if okP and type(stats) == "table" then
-                        S.scripts += stats.total
-                        S.unreadable += stats.unavailable
-                    end
-                end
-                S.rowState, S.rowFraction = "item", 0.25
-                S.title = "Mengumpulkan " .. entry.name
-                S.fraction = svcFraction(i, 0.25)
-                push(true)
-            elseif info.state == "tick" then
-                local got = (info.count or 0) - baseCount
-                local est = math.max(1, tonumber(entry.items) or 1)
-                local sub = math.min(0.98, got / est)
-                S.items = info.count or 0
-                S.rowFraction = 0.25 + 0.75 * sub
-                S.detail = entry.name .. "  -  " .. math.floor(got) .. " item"
-                S.fraction = svcFraction(i, 0.25 + 0.75 * sub)
-                push(false)
-            elseif info.state == "done" then
-                local got = (info.count or 0) - baseCount
-                S.items = info.count or 0
-                S.row, S.rowState, S.rowFraction = i, "done", 1
-                S.detail = entry.name .. "  -  " .. math.floor(got) .. " item"
-                S.fraction = svcFraction(i, 1)
-                if i == count then
-                    S.title = "Menyiapkan file RBXL"
-                end
-                push(true)
-                if type(hooks.rowDone) == "function" then pcall(hooks.rowDone, i, got) end
-            end
-        elseif ph == "encode" then
-            local idx = info.index or 0
-            local tot = math.max(1, info.total or 1)
-            S.stage = "encode"
-            S.row = nil
-            S.title = "Menyusun file RBXL"
-            S.detail = tostring(info.class) .. "  -  " .. math.floor(info.n or 0) .. " objek  (" .. idx .. "/" .. tot .. ")"
-            S.fraction = SERVICES_SHARE + ENCODE_SHARE * (idx / tot)
-            push(true)
-        elseif ph == "write" then
-            local written = info.written or 0
-            local tot = math.max(1, info.total or 1)
-            S.stage = "write"
-            S.row = nil
-            S.title = "Menulis file"
-            S.detail = string.format("%.1f / %.1f MB", written / 1048576, tot / 1048576)
-            S.bytes = tot
-            S.fraction = SERVICES_SHARE + ENCODE_SHARE + (1 - SERVICES_SHARE - ENCODE_SHARE) * math.min(1, written / tot)
-            push(true)
-        end
-    end
-
-    local options = {
-        mode = "invalid",
-        ExtraInstances = instances,
-        VirtualRoots = virtualSpecs,
-        IsModel = false,
-        Binary = true,
-        XML = false,
-        FilePath = path,
-        IgnoreList = ignore,
-        OnProgress = onProgress,
-        YieldSlice = PlaceKit.YIELD_SLICE,
-        AvoidFileOverwrite = false,
-        IgnoreDefaultProperties = true,
-        IgnoreNotArchivable = false,
-        NilInstances = false,
-        SavePlayers = false,
-        SavePlayerCharacters = false,
-        RemovePlayerCharacters = true,
-        ShowStatus = false,
-        ReadMe = false,
-        Decompile = false,
-        DecompileTimeout = 8,
-        BytecodeTimeout = 4,
-        DecompileJobless = false,
-        scriptcache = true,
-        SaveBytecode = false,
-        AlternativeWritefile = true,
-        IgnoreDefaultPlayerScripts = true,
-        SafeMode = false,
-    }
-
-    local started = os.clock()
-    if type(saver) ~= "function" then
-        return false, loadErr or "engine bawaan tidak termuat", {row = currentIdx}
-    end
-
-    PlaceKit.setSourceMode(false, unreadable, recovered)
-    local ok, result = pcall(saver, options)
-    PlaceKit.setSourceMode(true, nil)
-
-    if cancelFlag then
-        return false, "dibatalkan", {cancelled = true, row = currentIdx}
-    end
-    if not ok then
-        return false, tostring(result), {row = currentIdx}
-    end
-
-    local finalPath = (type(result) == "string" and result ~= "") and result or path
-    S.fraction, S.stage, S.row = 1, "done", nil
-    S.title, S.detail = "Selesai", ""
-    push(true)
-
-    return true, finalPath, {
-        name = tostring(finalPath):match("[^/\\]+$") or tostring(finalPath),
-        services = count,
-        items = S.items,
-        scripts = S.scripts,
-        unreadable = math.max(#unreadable, S.unreadable),
-        recovered = S.recovered or 0,
-        bytes = S.bytes,
-        seconds = os.clock() - started,
-    }
-end
 
 local RBXLImporter = (function()
     if type(buffer) ~= "table" or type(buffer.create) ~= "function" or type(bit32) ~= "table" then
@@ -1801,7 +643,7 @@ local RBXLImporter = (function()
             import = function() return {ok = false, err = "buffer tidak tersedia"} end,
             scanFiles = function() return {} end,
             readFile = function() return nil, "readfile tidak tersedia" end,
-            setEnv = function() end,
+            formatReport = function() return "buffer tidak tersedia" end,
         }
     end
 
@@ -1813,7 +655,6 @@ local RBXLImporter = (function()
         local writeu8 = buffer.writeu8
         local bcopy, bfill, bcreate = buffer.copy, buffer.fill, buffer.create
 
-        S.X = S.X or {}
         S.pace = S.pace or function() end
 
         local POW2, MASK = {}, {}
@@ -2435,7 +1276,7 @@ local RBXLImporter = (function()
 
     do
         local band, rshift, rrotate = bit32.band, bit32.rshift, bit32.rrotate
-        local readu8, readu16, readi32 = buffer.readu8, buffer.readu16, buffer.readi32
+        local readu8, readu16, readi16, readi32 = buffer.readu8, buffer.readu16, buffer.readi16, buffer.readi32
         local readf32, readf64, readstring = buffer.readf32, buffer.readf64, buffer.readstring
         local wu32 = buffer.writeu32
         local SIG = "<roblox!\137\255\r\n\26\n"
@@ -2591,9 +1432,7 @@ local RBXLImporter = (function()
             return get, pos + 12 * n
         end
 
-        G[0x10] = function(cb, p0, pEnd, n)
-            return cframeColumn(cb, p0, n)
-        end
+        G[0x10] = function(cb, p0, pEnd, n) return cframeColumn(cb, p0, n) end
         G[0x12] = function(cb, p0, pEnd, n) return function(i) return be32(cb, p0, n, i) end end
         G[0x13] = function(cb, p0, pEnd, n)
             local arr, acc = {}, 0
@@ -2770,7 +1609,6 @@ local RBXLImporter = (function()
             end
             local uriCode = 1
             if c1 ~= uriCount and c2 == uriCount and uriCount > 0 then uriCode = 2 end
-            S.contentCode = uriCode
             for i = 0, n - 1 do
                 if types[i] == uriCode then
                     c = c + 1
@@ -2790,8 +1628,8 @@ local RBXLImporter = (function()
         S.getters = G
 
         function S.binOpen(fb, flen)
-            if flen < 32 then error("File terlalu kecil untuk .rbxl", 0) end
-            if readstring(fb, 0, 14) ~= SIG then error("Header .rbxl tidak valid", 0) end
+            if flen < 32 then error("File terlalu kecil untuk .rbxl/.rbxm", 0) end
+            if readstring(fb, 0, 14) ~= SIG then error("Header biner Roblox tidak valid", 0) end
             local bin = {
                 fb = fb, flen = flen,
                 version = readu16(fb, 14),
@@ -2810,7 +1648,7 @@ local RBXLImporter = (function()
                 local unc = readu32(fb, pos + 8)
                 local dataOff = pos + 16
                 local dataLen = (comp == 0) and unc or comp
-                if dataOff + dataLen > flen then error("Chunk " .. name .. " terpotong (file rusak/tidak lengkap)", 0) end
+                if dataOff + dataLen > flen then error("Chunk " .. name .. " terpotong", 0) end
                 chunks[#chunks + 1] = {name = name, comp = comp, unc = unc, off = dataOff, len = dataLen}
                 if comp ~= 0 and bin.compression == "TANPA" and dataLen >= 4 then
                     bin.compression = (readu32(fb, dataOff) == 4247762216) and "ZSTD" or "LZ4"
@@ -2818,7 +1656,7 @@ local RBXLImporter = (function()
                 pos = dataOff + dataLen
                 if name == "END" then break end
             end
-            if #chunks == 0 or chunks[#chunks].name ~= "END" then error("Chunk END tidak ditemukan (file terpotong)", 0) end
+            if #chunks == 0 or chunks[#chunks].name ~= "END" then error("Chunk END tidak ditemukan", 0) end
             return bin
         end
 
@@ -2948,7 +1786,7 @@ local RBXLImporter = (function()
                     local b, o, l = S.binChunk(bin, pr.chunk)
                     local ok, getter = pcall(gf, b, o + pr.head, o + l, cls.count, model)
                     if ok and getter then
-                        cols[#cols + 1] = {name = pr.name, tid = pr.tid, get = getter, cb = b, p0 = o + pr.head, pEnd = o + l, n = cls.count}
+                        cols[#cols + 1] = {name = pr.name, tid = pr.tid, get = getter}
                     else
                         cols[#cols + 1] = {name = pr.name, tid = pr.tid, bad = tostring(getter)}
                     end
@@ -3028,7 +1866,6 @@ local RBXLImporter = (function()
             s = gsub(s, "&(%a+);", function(n) return ENT[n] or ("&" .. n .. ";") end)
             return s
         end
-        S.xmlUnescape = unescape
 
         local function num(t)
             if t == nil then return 0 end
@@ -3176,7 +2013,6 @@ local RBXLImporter = (function()
             return "String", ""
         end
         XD["ContentId"] = XD["Content"]
-        S.xmlDecoders = XD
 
         local function attr(tagText, name)
             return match(tagText, "%f[%w]" .. name .. '%s*=%s*"([^"]*)"')
@@ -3207,10 +2043,10 @@ local RBXLImporter = (function()
             local pos = 1
             local itemCount = 0
             local len = #data
-            local function resolve(entry, np, raw, rawBad)
+            local function resolve(entry, np)
                 local parentIdx = 0
                 if depth > 1 then parentIdx = stack[depth - 1].idx or 0 end
-                entry.idx = handlers.item(entry.class, entry.ref, parentIdx, pn, pk, pv, np, pos, raw, rawBad)
+                entry.idx = handlers.item(entry.class, entry.ref, parentIdx, pn, pk, pv, np)
                 itemCount = itemCount + 1
                 if itemCount % 2000 == 0 then S.pace() end
             end
@@ -3272,8 +2108,6 @@ local RBXLImporter = (function()
                         elseif tag == "Properties" then
                             local np = 0
                             local top = stack[depth]
-                            local rawp, rawBad = nil, false
-                            if top and handlers.wantRaw and handlers.wantRaw(top.class) then rawp = {} end
                             if not selfClose then
                                 local p = gt + 1
                                 while true do
@@ -3295,10 +2129,6 @@ local RBXLImporter = (function()
                                             local ok, kind, val = pcall(dec, "")
                                             if ok and kind then np = np + 1; pn[np] = unescape(pname); pk[np] = kind; pv[np] = val end
                                         end
-                                        if rawp then
-                                            if ptag == "SharedString" then rawBad = true
-                                            elseif ptag ~= "Ref" and pname ~= "Name" and pname ~= "Source" then rawp[#rawp + 1] = sub(data, plt, pgt) end
-                                        end
                                         p = pgt + 1
                                     else
                                         local text, after, isCdata = readText(data, pgt + 1, ptag)
@@ -3309,10 +2139,6 @@ local RBXLImporter = (function()
                                                 np = np + 1; pn[np] = unescape(pname); pk[np] = kind; pv[np] = val
                                             end
                                         end
-                                        if rawp then
-                                            if ptag == "SharedString" then rawBad = true
-                                            elseif ptag ~= "Ref" and pname ~= "Name" and pname ~= "Source" then rawp[#rawp + 1] = sub(data, plt, after - 1) end
-                                        end
                                         p = after
                                     end
                                 end
@@ -3320,7 +2146,7 @@ local RBXLImporter = (function()
                             else
                                 pos = gt + 1
                             end
-                            if top and top.idx == nil then resolve(top, np, rawp and concat(rawp) or nil, rawBad) end
+                            if top and top.idx == nil then resolve(top, np) end
                         elseif tag == "SharedStrings" then
                             local map = {}
                             local p = gt + 1
@@ -3396,7 +2222,7 @@ local RBXLImporter = (function()
     end
 
     do
-        local pcall, typeof, ipairs, pairs, type = pcall, typeof, ipairs, pairs, type
+        local pcall, typeof, ipairs, type = pcall, typeof, ipairs, type
         local sub, find = string.sub, string.find
         local readu8, readu32, readi32, readf32, readf64, readstring = buffer.readu8, buffer.readu32, buffer.readi32, buffer.readf32, buffer.readf64, buffer.readstring
 
@@ -3411,7 +2237,6 @@ local RBXLImporter = (function()
             CollisionGroupId = true, PhysicalConfigData = true, LinkedSource = true,
             Attributes = true, AttributesReplicate = true, DefinesCapabilities2 = true,
         }
-        S.SKIP = SKIP
 
         local ALIAS_PART = {size = "Size", Color3uint8 = "Color", shape = "Shape", MaterialVariantSerialized = "MaterialVariant"}
         local ALIAS_MODEL = {WorldPivotData = "WorldPivot"}
@@ -3482,7 +2307,6 @@ local RBXLImporter = (function()
             pcall(run)
             return out
         end
-        S.decodeAttributes = decodeAttributes
 
         function S.newCtx(opts)
             return {
@@ -3496,7 +2320,7 @@ local RBXLImporter = (function()
                 unanchored = {},
                 meshTemplates = {},
                 groups = {},
-                scriptQ = {}, slTemplates = {}, assets = {}, sl = nil, fallbackServices = {},
+                scriptQ = {}, slTemplates = {}, sl = nil,
                 placeholdersByClass = {},
             }
         end
@@ -3553,7 +2377,7 @@ local RBXLImporter = (function()
             return p
         end
 
-        local function currentValue(ctx, inst, name)
+        local function currentValue(inst, name)
             local ok, cur = pcall(getter, inst, name)
             if ok then return true, cur end
             return false
@@ -3564,7 +2388,7 @@ local RBXLImporter = (function()
             local info = ctx.enumCache[key]
             if info == nil then
                 info = false
-                local ok, cur = currentValue(ctx, inst, name)
+                local ok, cur = currentValue(inst, name)
                 if ok and typeof(cur) == "EnumItem" then
                     local map = {}
                     for _, it in ipairs(cur.EnumType:GetEnumItems()) do map[it.Value] = it end
@@ -3587,7 +2411,7 @@ local RBXLImporter = (function()
             local key = className .. "." .. name
             local t = ctx.typeCache[key]
             if t == nil then
-                local ok, cur = currentValue(ctx, inst, name)
+                local ok, cur = currentValue(inst, name)
                 t = ok and typeof(cur) or false
                 ctx.typeCache[key] = t
             end
@@ -3617,9 +2441,6 @@ local RBXLImporter = (function()
                 ctx.stats.scriptsDirect = (ctx.stats.scriptsDirect or 0) + 1
             end
             ctx.scriptQ[#ctx.scriptQ + 1] = inst
-            if not direct and not ctx.sl then
-                S.noteFail(ctx, inst.ClassName, "Source", "Script.Source tidak dapat ditulis langsung (tersimpan di store)")
-            end
         end
 
         local function setMeshId(ctx, inst, value)
@@ -3652,7 +2473,6 @@ local RBXLImporter = (function()
             S.noteFail(ctx, "MeshPart", "MeshId", "tidak dapat diatur")
             return inst
         end
-        S.setMeshId = setMeshId
 
         local function setProp(ctx, inst, className, name, value)
             local ok, err = pcall(setter, inst, name, value)
@@ -3683,7 +2503,6 @@ local RBXLImporter = (function()
             local className = ci.class
             local opts = ctx.opts
             local skipScripts = (opts.Scripts == false)
-            if ci.script then ctx.stats.scriptNodes = (ctx.stats.scriptNodes or 0) + 1 end
             local plans = plansTmp
             local anyPrio = false
             for i = 1, n do
@@ -3762,7 +2581,7 @@ local RBXLImporter = (function()
                                     local item = enumItem(ctx, inst, className, name, value)
                                     if item == nil then
                                         ok = false
-                                        S.noteFail(ctx, className, name, "enum tidak dikenal (nilai " .. tostring(value) .. ")")
+                                        S.noteFail(ctx, className, name, "enum tidak dikenal (" .. tostring(value) .. ")")
                                     else
                                         value = item
                                     end
@@ -3789,17 +2608,11 @@ local RBXLImporter = (function()
             end
             return inst
         end
-        S.setProp = setProp
     end
 
     do
-        local pcall, type, ipairs, pairs, tostring, typeof = pcall, type, ipairs, pairs, tostring, typeof
+        local pcall, type, ipairs, tostring, typeof = pcall, type, ipairs, tostring, typeof
         local SL_ASSET = {Script = "InsertScriptScript", LocalScript = "InsertLocalScriptLocalScript", ModuleScript = "InsertModuleScriptModuleScript"}
-
-        function S.truncSet()
-            S._trunc = S._trunc or setmetatable({}, {__mode = "k"})
-            return S._trunc
-        end
 
         function S.store()
             return SourceBridge.store()
@@ -3892,12 +2705,12 @@ local RBXLImporter = (function()
             local n = #q
             if n == 0 then return end
             local reg = S.store()
-            local env = ctx.sl
+            local env = ctx.sl or S.slEnv()
             for i = 1, n do
                 local scr = q[i]
                 local text = reg[scr]
-                if scr and text and env then
-                    local r = injectOne(ctx, env, scr, text)
+                if scr and text then
+                    local r = injectOne(ctx, env or {}, scr, text)
                     if r == "ok" then ctx.stats.slInjected = (ctx.stats.slInjected or 0) + 1
                     elseif r == "plain" then ctx.stats.slPlain = (ctx.stats.slPlain or 0) + 1
                     else ctx.stats.slFailed = (ctx.stats.slFailed or 0) + 1 end
@@ -3908,40 +2721,6 @@ local RBXLImporter = (function()
                 end
             end
             ctx.scriptQ = {}
-        end
-
-        local moduleCache = setmetatable({}, {__mode = "k"})
-        function S.requireModule(module)
-            if typeof(module) ~= "Instance" then return false end
-            local src = S.store()[module]
-            if type(src) ~= "string" or src == "" then return false end
-            local st = moduleCache[module]
-            if st then
-                if st.loading then error("Requested module was required recursively", 2) end
-                return true, st.value
-            end
-            local ls = localLoadstring
-            if type(ls) ~= "function" then return false end
-            local okCompile, f = pcall(ls, src, "@" .. tostring(module.Name))
-            if not okCompile or type(f) ~= "function" then return false end
-            pcall(function()
-                if type(getfenv) == "function" and type(setfenv) == "function" then
-                    local base = getfenv(f)
-                    if type(base) == "table" then
-                        setfenv(f, setmetatable({script = module}, {__index = base}))
-                    end
-                end
-            end)
-            st = {loading = true}
-            moduleCache[module] = st
-            local okR, res = pcall(f)
-            if not okR then
-                moduleCache[module] = nil
-                error(tostring(res), 0)
-            end
-            st.loading = false
-            st.value = res
-            return true, res
         end
     end
 
@@ -3958,7 +2737,6 @@ local RBXLImporter = (function()
             RobloxPluginGuiService = true, Visit = true, DataModel = true, LogService = true, Stats = true,
         }
         local PROTECTED_CLASSES = {Terrain = true, Camera = true}
-        S.IGNORE_SERVICES = IGNORE_SERVICES
 
         local function setterP(i, n, v) i[n] = v end
         local function getterP(i, n) return i[n] end
@@ -4106,7 +2884,7 @@ local RBXLImporter = (function()
             end
         end
 
-        local function runBinFallback(ctx, model, targetParent, rootOverride, stats)
+        local function runBin(ctx, model, targetParent, rootOverride, stats)
             local opts = ctx.opts
             local nodeClass, parentOf, kidsOf = model.nodeClass, model.parent, model.kids
             local colsByClass = {}
@@ -4114,7 +2892,6 @@ local RBXLImporter = (function()
                 colsByClass[cls.id] = S.binColumns(model, cls)
             end
             local instByNode = {}
-            local ciByNode = {}
             local refMap = {}
             ctx.refMap = refMap
 
@@ -4124,7 +2901,8 @@ local RBXLImporter = (function()
                     if rootOverride then return targetParent end
                     local cls = nodeClass[idx]
                     if cls then
-                        return serviceInstance(cls.name, true)
+                        local svc = serviceInstance(cls.name, true)
+                        return svc or targetParent
                     end
                     return targetParent
                 end
@@ -4159,7 +2937,6 @@ local RBXLImporter = (function()
                 instByNode[idx] = inst
                 refMap[idx - 1] = inst
                 local ci = S.classInfo(ctx, cname, inst)
-                ciByNode[idx] = ci
                 local localIdx = 0
                 for r = 1, cls.count do
                     if cls.refs[r] + 1 == idx then localIdx = r - 1; break end
@@ -4211,8 +2988,11 @@ local RBXLImporter = (function()
                 item = function(className, ref, parentIdx, pn, pk, pv, np)
                     local liveP
                     if parentIdx == 0 then
-                        if rootOverride then liveP = targetParent
-                        else liveP = serviceInstance(className, true) end
+                        if rootOverride then
+                            liveP = targetParent
+                        else
+                            liveP = serviceInstance(className, true) or targetParent
+                        end
                     else
                         local pnNode = nodes[parentIdx]
                         liveP = pnNode and pnNode.inst
@@ -4292,7 +3072,7 @@ local RBXLImporter = (function()
                 local okExec, execErr
                 if spec.kind == "binary" then
                     local model = spec.model or S.binLoad(spec.bin)
-                    okExec, execErr = runBinFallback(ctx, model, targetParent, rootOverride, ctx.stats)
+                    okExec, execErr = runBin(ctx, model, targetParent, rootOverride, ctx.stats)
                 elseif spec.kind == "xml" then
                     okExec, execErr = runXml(ctx, spec.data, targetParent, rootOverride, ctx.stats)
                 else
@@ -4399,7 +3179,7 @@ local RBXLImporter = (function()
             local found, seen = {}, {}
             local queue = {}
             for _, d in ipairs(dirs) do
-                if safeIsFolder(d) then queue[#queue + 1] = {path = d, depth = 0} end
+                if d == "." or safeIsFolder(d) then queue[#queue + 1] = {path = d, depth = 0} end
             end
             local qi, visited = 1, 0
             while queue[qi] and visited < 120 do
@@ -4496,33 +3276,12 @@ local RBXLImporter = (function()
                         parts = parts + cls.count
                     end
                 end
-                local topServices = {}
-                for _, rIdx in ipairs(model.roots) do
-                    local rCls = model.nodeClass[rIdx]
-                    if rCls then
-                        local cnt = 1
-                        local stack = {rIdx}
-                        while #stack > 0 do
-                            local cur = table.remove(stack)
-                            local ks = model.kids[cur]
-                            if ks then
-                                for _, c in ipairs(ks) do
-                                    cnt = cnt + 1
-                                    stack[#stack + 1] = c
-                                end
-                            end
-                        end
-                        topServices[#topServices + 1] = {name = rCls.name, count = cnt}
-                    end
-                end
-                sort(topServices, function(a, b) return a.count > b.count end)
                 return {
                     ok = true, path = path, name = baseOf(path), kind = "binary",
                     compression = bin.compression, version = bin.version,
                     size = size, sizeText = fmtSize(size),
                     instances = totalInst, scripts = scripts, parts = parts,
-                    classes = classes, topServices = topServices,
-                    model = model,
+                    classes = classes, model = model,
                 }
             else
                 local okScan, scanOrErr = pcall(S.xmlScan, data)
@@ -4535,17 +3294,11 @@ local RBXLImporter = (function()
                     if cname == "Script" or cname == "LocalScript" or cname == "ModuleScript" then scripts = scripts + cnt
                     elseif find(cname, "Part", 1, true) or cname == "UnionOperation" or cname == "MeshPart" then parts = parts + cnt end
                 end
-                local topServices = {}
-                for _, r in ipairs(sc.roots or {}) do
-                    topServices[#topServices + 1] = {name = r.class, count = r.count}
-                end
-                sort(topServices, function(a, b) return a.count > b.count end)
                 return {
                     ok = true, path = path, name = baseOf(path), kind = "xml",
                     compression = "XML", size = size, sizeText = fmtSize(size),
                     instances = sc.total, scripts = scripts, parts = parts,
-                    classes = sc.classes, topServices = topServices,
-                    data = data,
+                    classes = sc.classes, data = data,
                 }
             end
         end
@@ -4582,9 +3335,9 @@ local RBXLImporter = (function()
             local lines = {}
             local function add(s) lines[#lines + 1] = s end
             local info = imp.info or {}
-            add("=== RBXL IMPORT REPORT ===")
+            add("=== RBXL/RBXM IMPORT REPORT ===")
             if info.name then
-                add(format("File: %s (%s, %s)", tostring(info.name), tostring(info.sizeText or ""), tostring(info.compression or info.kind or "")))
+                add(string.format("File: %s (%s, %s)", tostring(info.name), tostring(info.sizeText or ""), tostring(info.compression or info.kind or "")))
             end
             if imp.cancelled then
                 add("Status: DIBATALKAN")
@@ -4594,54 +3347,304 @@ local RBXLImporter = (function()
                 add("Status: GAGAL - " .. tostring(imp.err or "?"))
             end
             if imp.elapsed then
-                add(format("Waktu: %.2f detik", imp.elapsed))
+                add(string.format("Waktu: %.2f detik", imp.elapsed))
             end
             local st = imp.stats
             if st then
-                add(format("Objek dibuat: %d | Digabung: %d | Placeholder: %d", st.created or 0, st.merged or 0, st.placeholders or 0))
-                add(format("Properti diset: %d | Gagal: %d", st.propsSet or 0, st.propsFailed or 0))
-                add(format("Script: %d | Atribut: %d | Tag: %d", st.scripts or 0, st.attrs or 0, st.tags or 0))
-                if (st.slInjected or 0) > 0 or (st.slPlain or 0) > 0 or (st.slFailed or 0) > 0 then
-                    add(format("Studio Lite: %d terinjeksi, %d polos, %d gagal", st.slInjected or 0, st.slPlain or 0, st.slFailed or 0))
-                end
-                if (st.slAnchored or 0) > 0 then
-                    add(format("SL Anchor: %d part diamankan sementara", st.slAnchored or 0))
-                end
-            end
-            if imp.placeholdersByClass then
-                local phParts = {}
-                for cname, cnt in pairs(imp.placeholdersByClass) do
-                    phParts[#phParts + 1] = format("%s (%d)", cname, cnt)
-                end
-                if #phParts > 0 then
-                    sort(phParts)
-                    add("Placeholder (Folder): " .. concat(phParts, ", "))
-                end
-            end
-            if imp.failList and #imp.failList > 0 then
-                add("--- Detail Properti Gagal ---")
-                for i = 1, math.min(#imp.failList, 15) do
-                    local f = imp.failList[i]
-                    add(format("• %s [x%d]: %s", f.key, f.n, f.err))
-                end
-                if #imp.failList > 15 then
-                    add(format("... +%d properti lain", #imp.failList - 15))
-                end
+                add(string.format("Objek: %d | Digabung: %d | Placeholder: %d", st.created or 0, st.merged or 0, st.placeholders or 0))
+                add(string.format("Properti: %d | Gagal: %d | Script: %d", st.propsSet or 0, st.propsFailed or 0, st.scripts or 0))
             end
             return concat(lines, "\n")
         end
-
-        function S.setEnv() end
     end
 
     return S
 end)()
 
-return {
-    SourceBridge = SourceBridge,
-    PlaceKit = PlaceKit,
-    RBXLImporter = RBXLImporter,
-    readBestScriptSource = readBestScriptSource,
-    loadEngine = loadEngine,
-    findEngine = findEngine,
-}
+-- ==========================================
+-- UI PANEL (IKYY IMPORTER)
+-- ==========================================
+local GUI_NAME = "IKYY_Importer_UI"
+pcall(function()
+    local old1 = CoreGui:FindFirstChild(GUI_NAME)
+    if old1 then old1:Destroy() end
+end)
+pcall(function()
+    local pg = Player:FindFirstChild("PlayerGui")
+    local old2 = pg and pg:FindFirstChild(GUI_NAME)
+    if old2 then old2:Destroy() end
+end)
+
+local ScreenGui = Instance.new("ScreenGui")
+ScreenGui.Name = GUI_NAME
+ScreenGui.ResetOnSpawn = false
+ScreenGui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+local okParent = pcall(function()
+    ScreenGui.Parent = CoreGui
+end)
+if not okParent or not ScreenGui.Parent then
+    ScreenGui.Parent = Player:WaitForChild("PlayerGui")
+end
+SourceBridge.setGui(ScreenGui)
+
+local ToggleBtn = Instance.new("TextButton")
+ToggleBtn.Name = "ToggleBtn"
+ToggleBtn.Size = UDim2.new(0, 130, 0, 34)
+ToggleBtn.Position = UDim2.new(0, 14, 0, 14)
+ToggleBtn.BackgroundColor3 = Color3.fromRGB(18, 18, 22)
+ToggleBtn.BorderSizePixel = 0
+ToggleBtn.Font = Enum.Font.GothamBold
+ToggleBtn.Text = "IKYY IMPORTER"
+ToggleBtn.TextColor3 = Color3.fromRGB(245, 245, 250)
+ToggleBtn.TextSize = 12
+ToggleBtn.Parent = ScreenGui
+Instance.new("UICorner", ToggleBtn).CornerRadius = UDim.new(0, 8)
+local ToggleStroke = Instance.new("UIStroke", ToggleBtn)
+ToggleStroke.Color = Color3.fromRGB(60, 60, 72)
+ToggleStroke.Thickness = 1
+
+local MainFrame = Instance.new("Frame")
+MainFrame.Name = "MainFrame"
+MainFrame.Size = UDim2.new(0, 360, 0, 410)
+MainFrame.Position = UDim2.new(0.5, -180, 0.5, -205)
+MainFrame.BackgroundColor3 = Color3.fromRGB(16, 16, 20)
+MainFrame.BorderSizePixel = 0
+MainFrame.Active = true
+MainFrame.Draggable = true
+MainFrame.Parent = ScreenGui
+Instance.new("UICorner", MainFrame).CornerRadius = UDim.new(0, 12)
+local MainStroke = Instance.new("UIStroke", MainFrame)
+MainStroke.Color = Color3.fromRGB(52, 52, 64)
+MainStroke.Thickness = 1
+
+local Header = Instance.new("Frame")
+Header.Size = UDim2.new(1, 0, 0, 38)
+Header.BackgroundColor3 = Color3.fromRGB(24, 24, 30)
+Header.BorderSizePixel = 0
+Header.Parent = MainFrame
+Instance.new("UICorner", Header).CornerRadius = UDim.new(0, 12)
+
+local TitleLbl = Instance.new("TextLabel")
+TitleLbl.Size = UDim2.new(1, -80, 1, 0)
+TitleLbl.Position = UDim2.new(0, 12, 0, 0)
+TitleLbl.BackgroundTransparency = 1
+TitleLbl.Font = Enum.Font.GothamBold
+TitleLbl.Text = "IKYY RBXL/RBXM IMPORTER"
+TitleLbl.TextColor3 = Color3.fromRGB(255, 255, 255)
+TitleLbl.TextSize = 13
+TitleLbl.TextXAlignment = Enum.TextXAlignment.Left
+TitleLbl.Parent = Header
+
+local BrandLbl = Instance.new("TextLabel")
+BrandLbl.Size = UDim2.new(0, 70, 1, 0)
+BrandLbl.Position = UDim2.new(1, -78, 0, 0)
+BrandLbl.BackgroundTransparency = 1
+BrandLbl.Font = Enum.Font.Gotham
+BrandLbl.Text = "by ikyy"
+BrandLbl.TextColor3 = Color3.fromRGB(150, 150, 168)
+BrandLbl.TextSize = 11
+BrandLbl.TextXAlignment = Enum.TextXAlignment.Right
+BrandLbl.Parent = Header
+
+local PathBox = Instance.new("TextBox")
+PathBox.Size = UDim2.new(1, -24, 0, 34)
+PathBox.Position = UDim2.new(0, 12, 0, 48)
+PathBox.BackgroundColor3 = Color3.fromRGB(26, 26, 33)
+PathBox.BorderSizePixel = 0
+PathBox.Font = Enum.Font.Gotham
+PathBox.PlaceholderText = "Path file (.rbxl / .rbxm) atau pilih dari daftar..."
+PathBox.PlaceholderColor3 = Color3.fromRGB(120, 120, 136)
+PathBox.Text = ""
+PathBox.TextColor3 = Color3.fromRGB(240, 240, 245)
+PathBox.TextSize = 12
+PathBox.ClearTextOnFocus = false
+PathBox.TextXAlignment = Enum.TextXAlignment.Left
+PathBox.Parent = MainFrame
+Instance.new("UICorner", PathBox).CornerRadius = UDim.new(0, 8)
+local PadPath = Instance.new("UIPadding", PathBox)
+PadPath.PaddingLeft = UDim.new(0, 10)
+PadPath.PaddingRight = UDim.new(0, 10)
+
+local BtnRow = Instance.new("Frame")
+BtnRow.Size = UDim2.new(1, -24, 0, 32)
+BtnRow.Position = UDim2.new(0, 12, 0, 90)
+BtnRow.BackgroundTransparency = 1
+BtnRow.Parent = MainFrame
+
+local function makeBtn(text, xScale, wScale, bgColor)
+    local b = Instance.new("TextButton")
+    b.Size = UDim2.new(wScale, -4, 1, 0)
+    b.Position = UDim2.new(xScale, 2, 0, 0)
+    b.BackgroundColor3 = bgColor
+    b.BorderSizePixel = 0
+    b.Font = Enum.Font.GothamBold
+    b.Text = text
+    b.TextColor3 = Color3.fromRGB(255, 255, 255)
+    b.TextSize = 11
+    b.Parent = BtnRow
+    Instance.new("UICorner", b).CornerRadius = UDim.new(0, 7)
+    return b
+end
+
+local ScanBtn = makeBtn("SCAN", 0, 0.333, Color3.fromRGB(42, 44, 56))
+local AnalyzeBtn = makeBtn("ANALYZE", 0.333, 0.333, Color3.fromRGB(48, 72, 118))
+local ImportBtn = makeBtn("IMPORT", 0.666, 0.334, Color3.fromRGB(38, 128, 78))
+
+local FileList = Instance.new("ScrollingFrame")
+FileList.Size = UDim2.new(1, -24, 0, 125)
+FileList.Position = UDim2.new(0, 12, 0, 130)
+FileList.BackgroundColor3 = Color3.fromRGB(22, 22, 28)
+FileList.BorderSizePixel = 0
+FileList.ScrollBarThickness = 4
+FileList.CanvasSize = UDim2.new(0, 0, 0, 0)
+FileList.AutomaticCanvasSize = Enum.AutomaticSize.Y
+FileList.Parent = MainFrame
+Instance.new("UICorner", FileList).CornerRadius = UDim.new(0, 8)
+local ListLayout = Instance.new("UIListLayout", FileList)
+ListLayout.Padding = UDim.new(0, 4)
+local ListPad = Instance.new("UIPadding", FileList)
+ListPad.PaddingTop = UDim.new(0, 6)
+ListPad.PaddingBottom = UDim.new(0, 6)
+ListPad.PaddingLeft = UDim.new(0, 6)
+ListPad.PaddingRight = UDim.new(0, 6)
+
+local ProgressBg = Instance.new("Frame")
+ProgressBg.Size = UDim2.new(1, -24, 0, 8)
+ProgressBg.Position = UDim2.new(0, 12, 0, 263)
+ProgressBg.BackgroundColor3 = Color3.fromRGB(30, 30, 38)
+ProgressBg.BorderSizePixel = 0
+ProgressBg.Parent = MainFrame
+Instance.new("UICorner", ProgressBg).CornerRadius = UDim.new(1, 0)
+
+local ProgressFill = Instance.new("Frame")
+ProgressFill.Size = UDim2.new(0, 0, 1, 0)
+ProgressFill.BackgroundColor3 = Color3.fromRGB(64, 175, 112)
+ProgressFill.BorderSizePixel = 0
+ProgressFill.Parent = ProgressBg
+Instance.new("UICorner", ProgressFill).CornerRadius = UDim.new(1, 0)
+
+local StatusBox = Instance.new("TextLabel")
+StatusBox.Size = UDim2.new(1, -24, 0, 120)
+StatusBox.Position = UDim2.new(0, 12, 0, 278)
+StatusBox.BackgroundColor3 = Color3.fromRGB(22, 22, 28)
+StatusBox.BorderSizePixel = 0
+StatusBox.Font = Enum.Font.Code
+StatusBox.Text = "Siap. Klik SCAN untuk mencari file .rbxl/.rbxm."
+StatusBox.TextColor3 = Color3.fromRGB(215, 220, 232)
+StatusBox.TextSize = 11
+StatusBox.TextWrapped = true
+StatusBox.TextXAlignment = Enum.TextXAlignment.Left
+StatusBox.TextYAlignment = Enum.TextYAlignment.Top
+StatusBox.Parent = MainFrame
+Instance.new("UICorner", StatusBox).CornerRadius = UDim.new(0, 8)
+local StatusPad = Instance.new("UIPadding", StatusBox)
+StatusPad.PaddingTop = UDim.new(0, 8)
+StatusPad.PaddingBottom = UDim.new(0, 8)
+StatusPad.PaddingLeft = UDim.new(0, 8)
+StatusPad.PaddingRight = UDim.new(0, 8)
+
+ToggleBtn.MouseButton1Click:Connect(function()
+    MainFrame.Visible = not MainFrame.Visible
+end)
+
+local function setStatus(text, pct)
+    StatusBox.Text = tostring(text or "")
+    if type(pct) == "number" then
+        local clamped = math.clamp(pct, 0, 1)
+        TweenService:Create(ProgressFill, TweenInfo.new(0.12), {
+            Size = UDim2.new(clamped, 0, 1, 0)
+        }):Play()
+    end
+end
+
+local function refreshFiles()
+    for _, child in ipairs(FileList:GetChildren()) do
+        if child:IsA("TextButton") then child:Destroy() end
+    end
+    local files = RBXLImporter.scanFiles()
+    if #files == 0 then
+        setStatus("Tidak ada file .rbxl/.rbxm ditemukan di folder workspace/Copy Map. Ketik path manual di atas.", 0)
+        return
+    end
+    setStatus("Ditemukan " .. #files .. " file. Pilih file lalu klik ANALYZE atau IMPORT.", 0)
+    for _, f in ipairs(files) do
+        local item = Instance.new("TextButton")
+        item.Size = UDim2.new(1, 0, 0, 26)
+        item.BackgroundColor3 = Color3.fromRGB(32, 32, 42)
+        item.BorderSizePixel = 0
+        item.Font = Enum.Font.Gotham
+        item.Text = "  " .. f.name
+        item.TextColor3 = Color3.fromRGB(235, 235, 245)
+        item.TextSize = 11
+        item.TextXAlignment = Enum.TextXAlignment.Left
+        item.Parent = FileList
+        Instance.new("UICorner", item).CornerRadius = UDim.new(0, 6)
+        item.MouseButton1Click:Connect(function()
+            PathBox.Text = f.path
+            setStatus("Terpilih: " .. f.path, 0)
+        end)
+    end
+end
+
+local busy = false
+
+ScanBtn.MouseButton1Click:Connect(function()
+    if busy then return end
+    refreshFiles()
+end)
+
+AnalyzeBtn.MouseButton1Click:Connect(function()
+    if busy then return end
+    local target = PathBox.Text
+    if target == "" then
+        setStatus("Masukkan path file terlebih dahulu.", 0)
+        return
+    end
+    busy = true
+    setStatus("Menganalisis file...", 0.25)
+    task.spawn(function()
+        local info = RBXLImporter.analyze(target)
+        if not info.ok then
+            setStatus("GAGAL: " .. tostring(info.err), 0)
+        else
+            setStatus(string.format(
+                "File: %s\nFormat: %s (%s) | Ukuran: %s\nTotal Objek: %d | Part: %d | Script: %d",
+                tostring(info.name),
+                tostring(info.kind),
+                tostring(info.compression),
+                tostring(info.sizeText),
+                info.instances or 0,
+                info.parts or 0,
+                info.scripts or 0
+            ), 1)
+        end
+        busy = false
+    end)
+end)
+
+ImportBtn.MouseButton1Click:Connect(function()
+    if busy then return end
+    local target = PathBox.Text
+    if target == "" then
+        setStatus("Masukkan path file terlebih dahulu.", 0)
+        return
+    end
+    busy = true
+    setStatus("Memulai import...", 0.05)
+    task.spawn(function()
+        local res = RBXLImporter.import(target, {
+            TargetParent = Workspace,
+            RootOverride = (target:lower():sub(-5) == ".rbxm" or target:lower():sub(-6) == ".rbxmx") and true or nil,
+            StudioLite = true,
+        }, {
+            progress = function(st)
+                setStatus(string.format("[%s] %s (%.1fs)", tostring(st.stage), tostring(st.detail), st.elapsed or 0), st.pct or 0)
+            end
+        })
+        setStatus(RBXLImporter.formatReport(res), res.ok and 1 or 0)
+        busy = false
+    end)
+end)
+
+refreshFiles()
+print("IKYY IMPORTER AKTIF BY IKYY")
