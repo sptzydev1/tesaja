@@ -2797,13 +2797,12 @@ local function huffFromWeights(weights, nw)
         local w = weights[i]
         if w > 0 then
             local len = lshift(1, w - 1)
-            local st = rankStart[w]
             local nb = maxBits + 1 - w
-            for u = st, st + len - 1 do
+            for u = rankStart[w], rankStart[w] + len - 1 do
                 hsym[u + 1] = i
                 hnb[u + 1] = nb
             end
-            rankStart[w] = st + len
+            rankStart[w] = rankStart[w] + len
         end
     end
     return {maxBits = maxBits, sym = hsym, nb = hnb}
@@ -3091,7 +3090,7 @@ function S.zstd(src, sOff, sLen, dLen, stopAt)
             error("ZSTD: magic frame tidak dikenal", 0)
         end
     end
-    if dp ~= dLen and not (stopAt and dp >= stopAt) then error("ZSTD: ukuran hasil tidak cocok (" .. dp .. " dari " .. dLen .. ")", 0) end
+    if dp ~= dLen and not (stopAt and dp >= cap) then error("ZSTD: ukuran hasil tidak cocok (" .. dp .. " dari " .. dLen .. ")", 0) end
     return dst
 end
 function S.decompress(src, sOff, sLen, dLen, stopAt)
@@ -5265,1805 +5264,827 @@ local function postParts(ctx, inst, ci)
         if pcall(setterP, inst, "Anchored", true) then ctx.stats.slAnchored = (ctx.stats.slAnchored or 0) + 1 end
     elseif opts.AnchorDuringLoad ~= false then
         local okA, a = pcall(getterP, inst, "Anchored")
-        if okA and a == false and pcall(setterP, inst, "Anchored", true) then
-            ctx.unanchored[#ctx.unanchored + 1] = inst
-        end
-    end
-end
-local function realize(ctx, g, idx, className, names, kinds, vals, n, isXml)
-    local opts = ctx.opts
-    local parentIdx = g.parent[idx]
-    local mapped = g.inst[idx] ~= nil and g.live[idx] == true
-    local inst, mode
-    if mapped then
-        inst, mode = g.inst[idx], "mapped"
-        local okc, cn = pcall(function() return inst.ClassName end)
-        if okc and cn ~= className then
-            ctx.mappedAlt = ctx.mappedAlt or {}
-            ctx.mappedAlt[className] = cn
-            return
-        end
-    else
-        local parentLive = (parentIdx ~= 0 and g.live[parentIdx]) and g.inst[parentIdx] or nil
-        inst, mode = makeNode(ctx, className, parentLive)
-        if not inst then
-            ctx.stats.failedCreate = (ctx.stats.failedCreate or 0) + 1
-            g.inst[idx] = nil
-            return
-        end
-        if mode == "merged" then
-            g.live[idx] = true
-            ctx.stats.merged = ctx.stats.merged + 1
-            if opts.Mode == "replace" and className == "Terrain" then pcall(function() inst:Clear() end) end
-        elseif mode == "placeholder" then
-            ctx.stats.placeholders = ctx.stats.placeholders + 1
-        else
-            ctx.stats.created = ctx.stats.created + 1
-        end
-        g.inst[idx] = inst
-    end
-    local ci = S.classInfo(ctx, className, inst)
-    local newInst = S.applyProps(ctx, inst, ci, names, kinds, vals, n, isXml, mode == "mapped" or mode == "merged")
-    if newInst ~= inst then
-        inst = newInst
-        g.inst[idx] = inst
-    end
-    if mode == "new" then postParts(ctx, inst, ci) end
-    ctx.classCounts[className] = (ctx.classCounts[className] or 0) + 1
-end
-local UNIT_MAX = 250
-local function computeSizes(g, roots)
-    local size, order, n = {}, {}, 0
-    local stack, sp = {}, 0
-    for _, r in ipairs(roots) do sp = sp + 1; stack[sp] = r end
-    while sp > 0 do
-        local x = stack[sp]; stack[sp] = nil; sp = sp - 1
-        n = n + 1
-        order[n] = x
-        local kids = g.kids[x]
-        if kids then
-            for _, c in ipairs(kids) do
-                if g.inst[c] and g.included[c] then sp = sp + 1; stack[sp] = c end
-            end
-        end
-        if n % 20000 == 0 then S.pace() end
-    end
-    for i = n, 1, -1 do
-        local x = order[i]
-        local total = 1
-        local kids = g.kids[x]
-        if kids then
-            for _, c in ipairs(kids) do
-                local sc = size[c]
-                if sc then total = total + sc end
-            end
-        end
-        size[x] = total
-        if i % 20000 == 0 then S.pace() end
-    end
-    return size, n
-end
-local function isProtected(ch)
-    local okc, cls = pcall(function() return ch.ClassName end)
-    if okc and PROTECTED_CLASSES[cls] then return true end
-    local okn, nm = pcall(function() return ch.Name end)
-    if okn and type(nm) == "string" and sub(nm, 1, 3) == "SL_" then return true end
-    local okp, isPlayerLike = pcall(function() return ch:FindFirstChildOfClass("Humanoid") ~= nil end)
-    if okp and isPlayerLike then return true end
-    return false
-end
-local function replaceExisting(par, node)
-    local okn, nm = pcall(function() return node.Name end)
-    local okc, cls = pcall(function() return node.ClassName end)
-    if not (okn and okc) then return end
-    local okk, kids = pcall(par.GetChildren, par)
-    if not okk then return end
-    for _, ch in ipairs(kids) do
-        if ch ~= node then
-            local a, b = pcall(function() return ch.Name == nm and ch.ClassName == cls end)
-            if a and b and not isProtected(ch) then pcall(ch.Destroy, ch) end
-        end
-    end
-end
-local function phaseAttach(ctx, g)
-    local opts = ctx.opts
-    local tasks, tpar, ttop = {}, {}, {}
-    local tp = 0
-    local function push(idx, par, top)
-        tp = tp + 1
-        tasks[tp], tpar[tp], ttop[tp] = idx, par, top
-    end
-    local startList = {}
-    local rootsForSize = {}
-    local looseTarget = opts.Target
-    if not looseTarget then
-        local okw, w = pcall(game.GetService, game, "Workspace")
-        looseTarget = okw and w or workspace
-    end
-    for _, r in ipairs(g.roots) do
-        if g.included[r] and g.inst[r] then
-            if g.live[r] then
-                startList[#startList + 1] = {r, true}
-                rootsForSize[#rootsForSize + 1] = r
-            else
-                startList[#startList + 1] = {r, false}
-                rootsForSize[#rootsForSize + 1] = r
+        if okA and a == false then
+            if pcall(setterP, inst, "Anchored", true) then
+                ctx.unanchored[#ctx.unanchored + 1] = inst
             end
         end
     end
-    local size, totalNodes = computeSizes(g, rootsForSize)
-    local liveCount = 0
-    for _, e in ipairs(startList) do if g.live[e[1]] then liveCount = liveCount + 1 end end
-    local total = totalNodes - liveCount
-    if total < 1 then total = 1 end
-    local done = 0
-    local function pushChildren(idx, node, top)
-        local kids = g.kids[idx]
-        if not kids then return end
-        for i = #kids, 1, -1 do
-            local c = kids[i]
-            if g.included[c] and g.inst[c] then push(c, node, top) end
-        end
-    end
-    for i = #startList, 1, -1 do
-        local r, isLive = startList[i][1], startList[i][2]
-        if isLive then
-            pushChildren(r, g.inst[r], true)
-        else
-            push(r, looseTarget, true)
-        end
-    end
-    local function assemble(idx)
-        local stack, sp = {idx}, 1
-        while sp > 0 do
-            local x = stack[sp]; stack[sp] = nil; sp = sp - 1
-            local px = g.inst[x]
-            local kids = g.kids[x]
-            if kids then
-                for _, c in ipairs(kids) do
-                    local ci = g.inst[c]
-                    if ci and g.included[c] and not g.live[c] then
-                        if not pcall(setterP, ci, "Parent", px) then ctx.stats.parentFail = (ctx.stats.parentFail or 0) + 1 end
-                        sp = sp + 1; stack[sp] = c
-                    end
-                end
+end
+local function restoreParts(ctx)
+    if ctx.sl then
+        local n = 0
+        for _, inst in ipairs(ctx.unanchored) do
+            if inst and inst.Parent then
+                local okA, origA = pcall(inst.GetAttribute, inst, "SL_Anchored")
+                local okC, origC = pcall(inst.GetAttribute, inst, "SL_CanCollide")
+                if okA and type(origA) == "boolean" then pcall(setterP, inst, "Anchored", origA) end
+                if okC and type(origC) == "boolean" then pcall(setterP, inst, "CanCollide", origC) end
+                n = n + 1
+                if n % 2000 == 0 then S.pace() end
             end
         end
+        ctx.unanchored = {}
+        return n
     end
-    local counter = 0
-    while tp > 0 do
-        local idx, par, top = tasks[tp], tpar[tp], ttop[tp]
-        tasks[tp], tpar[tp], ttop[tp] = nil, nil, nil
-        tp = tp - 1
-        local node = g.inst[idx]
-        if node then
-            if g.live[idx] then
-                pushChildren(idx, node, false)
-            else
-                local sz = size[idx] or 1
-                if sz <= UNIT_MAX then assemble(idx) end
-                if opts.Mode == "replace" and top then replaceExisting(par, node) end
-                if not pcall(setterP, node, "Parent", par) then
-                    ctx.stats.parentFail = (ctx.stats.parentFail or 0) + 1
-                end
-                if sz <= UNIT_MAX then
-                    done = done + sz
-                else
-                    done = done + 1
-                    pushChildren(idx, node, false)
-                end
-                local nm = ""
-                if top then
-                    local okn, v = pcall(function() return node.Name end)
-                    if okn then nm = tostring(v) end
-                end
-                progress("PASANG", 60 + 30 * (done / total), nm)
-            end
-        end
-        counter = counter + 1
-        if counter % 4 == 0 then S.pace() end
-    end
-    ctx.stats.attached = done
-end
-local function phaseRefs(ctx, g, resolve)
-    local n = ctx.nref
-    for k = 1, n do
-        local inst, name, key = ctx.refI[k], ctx.refN[k], ctx.refK[k]
-        local target = resolve(key)
-        if target then
-            local ok, err = pcall(setterP, inst, name, target)
-            if not ok then
-                local okc, cn = pcall(function() return inst.ClassName end)
-                local cls = okc and cn or "?"
-                local done = false
-                local shr = S.hset()
-                if shr then done = pcall(shr, inst, name, target) end
-                if not done then S.noteFail(ctx, cls, name, err) end
-            else
-                ctx.stats.refsSet = (ctx.stats.refsSet or 0) + 1
-            end
-        else
-            ctx.stats.refsMissing = (ctx.stats.refsMissing or 0) + 1
-        end
-        if k % 500 == 0 then
-            progress("REF", 90 + 3 * (k / n), "")
-            S.pace()
-        end
-    end
-    ctx.refI, ctx.refN, ctx.refK = {}, {}, {}
-    ctx.nref = 0
-end
-local function phaseSharedStrings(ctx, ssMap)
-    for k = 1, ctx.nss do
-        local inst, name, key = ctx.ssI[k], ctx.ssN[k], ctx.ssK[k]
-        local bytes = ssMap and ssMap[key]
-        if bytes then
-            local okc, cn = pcall(function() return inst.ClassName end)
-            S.setProp(ctx, inst, okc and cn or "?", name, bytes)
-        end
-        if k % 200 == 0 then S.pace() end
-    end
-    ctx.ssI, ctx.ssN, ctx.ssK, ctx.nss = {}, {}, {}, 0
-end
-local function restoreAnchors(ctx)
-    local list = ctx.unanchored
-    local n = #list
-    local i = ctx.anchorPos or 0
-    while i < n do
-        i = i + 1
-        ctx.anchorPos = i
-        pcall(setterP, list[i], "Anchored", false)
-        if i % 1000 == 0 and sess and not sess.finishing then
-            progress("PULIH", 98 + 2 * (i / n), "")
-            S.pace()
-        end
-    end
-end
-local NATIVE_SKIP_CLASS = {Terrain = true, StarterPlayerScripts = true, StarterCharacterScripts = true}
-local NATIVE_SKIP_PROP = {UniqueId = true, HistoryId = true, ScriptGuid = true, SourceAssetId = true, CollisionGroupId = true,
-    Capabilities = true, DefinesCapabilities = true, SecurityCapabilities = true}
-
-local ASSET_NAMES = {}
-for _, nm in ipairs({"MeshId", "MeshContent", "TextureID", "TextureId", "TextureContent", "Texture", "ColorMap", "NormalMap",
-    "MetalnessMap", "RoughnessMap", "ShirtTemplate", "PantsTemplate", "Graphic", "Image", "ImageContent", "HoverImage", "PressedImage",
-    "SoundId", "AnimationId", "OverlayTextureId", "BaseTextureId", "SkyboxBk", "SkyboxDn", "SkyboxFt", "SkyboxLf", "SkyboxRt",
-    "SkyboxUp", "SunTextureId", "MoonTextureId", "CageMeshId", "ReferenceMeshId", "Video", "SoundGroupId"}) do
-    ASSET_NAMES[nm] = true
-end
-local function assetUri(v)
-    if typeof(v) == "Content" then
-        local okU, u = pcall(function() return v.Uri end)
-        v = okU and u or nil
-    end
-    if type(v) ~= "string" or v == "" then return nil end
-    return v
-end
-local function assetLooksValid(u)
-    return string.find(u, "^rbxassetid://") or string.find(u, "^rbxasset://") or string.find(u, "^rbxthumb://")
-        or string.find(u, "^https?://") or string.find(u, "^rbxhttp://") or string.find(u, "^%d+$")
-end
-local function assetKey(u)
-    local id = string.match(u, "rbxassetid://(%d+)") or string.match(u, "[%?&]id=(%d+)") or string.match(u, "^(%d+)$")
-    return id and ("id:" .. id) or u
-end
-function S.isAssetProp(name, kindName)
-    if ASSET_NAMES[name] then return true end
-    if kindName == "Content" then return true end
-    local n = #name
-    if n > 7 and string.sub(name, -7) == "Content" then return true end
-    return false
-end
-local function assetCandidates(name)
-    local t = {name}
-    if name == "MeshContent" then t[#t + 1] = "MeshId" end
-    if name == "TextureID" then t[#t + 1] = "TextureContent" end
-    if string.sub(name, -7) == "Content" and #name > 7 then
-        local b = string.sub(name, 1, -8)
-        t[#t + 1] = b .. "ID"; t[#t + 1] = b .. "Id"; t[#t + 1] = b
-    end
-    return t
-end
-local function assetTry(inst, name, want)
-    if pcall(setterP, inst, name, want) then return true end
-    if Content and Content.fromUri then
-        local okc, ct = pcall(Content.fromUri, want)
-        if okc and pcall(setterP, inst, name, ct) then return true end
-    end
-    local sh = S.hset and S.hset()
-    if sh and pcall(sh, inst, name, want) then return true end
-    local ssc = S.fn("setscriptable")
-    if ssc then
-        local okS, was = pcall(ssc, inst, name, true)
-        if okS then
-            local ok2 = pcall(setterP, inst, name, want)
-            if was == false then pcall(ssc, inst, name, false) end
-            if ok2 then return true end
-        end
-    end
-    return false
-end
-local function assetRead(inst, name)
-    local ok, cur = pcall(getterP, inst, name)
-    if ok then return true, assetUri(cur) end
-    local gh = S.hget and S.hget()
-    if gh then
-        local ok2, v = pcall(gh, inst, name)
-        if ok2 then return true, assetUri(v) end
-    end
-    return false, nil
-end
-local function assetForceWrite(inst, name, want)
-    local wantKey = assetKey(want)
-    local function verified()
-        local okR, cu = assetRead(inst, name)
-        if okR then return cu ~= nil and assetKey(cu) == wantKey end
-        return true
-    end
-    if assetTry(inst, name, want) and verified() then return true end
-    local si = S.fn("setthreadidentity") or S.fn("set_thread_identity") or S.fn("setidentity")
-    if not si then return false end
-    local gi = S.fn("getthreadidentity") or S.fn("get_thread_identity") or S.fn("getidentity")
-    local okG, old = false, nil
-    if gi then okG, old = pcall(gi) end
-    local res = false
-    for _, id in ipairs({8, 7, 6, 5, 4}) do
-        if pcall(si, id) and assetTry(inst, name, want) and verified() then res = true; break end
-    end
-    if okG and type(old) == "number" then pcall(si, old) end
-    return res
-end
-local COPY_PROPS = {"Name", "Size", "CFrame", "Color", "Material", "MaterialVariant", "Transparency", "Reflectance", "Anchored",
-    "CanCollide", "CanTouch", "CanQuery", "CastShadow", "Massless", "Locked", "RootPriority", "CollisionFidelity", "RenderFidelity",
-    "DoubleSided", "TextureID", "CustomPhysicalProperties", "CollisionGroup", "PivotOffset", "EnableFluidForces"}
-function S.copyPartProps(old, new)
-    for _, pn in ipairs(COPY_PROPS) do
-        local ok, v = pcall(getterP, old, pn)
-        if ok then pcall(setterP, new, pn, v) end
-    end
-    pcall(function()
-        for _, tg in ipairs(old:GetTags()) do new:AddTag(tg) end
-        for k, v in pairs(old:GetAttributes()) do new:SetAttribute(k, v) end
-    end)
-end
--- Samakan properti aset (MeshId/TextureID/Image/Decal/Texture/SoundId/dll) dengan isi file.
-function S.repairAsset(ctx, inst, className, name, value, kindName)
-    if not ctx.repair then return inst end
-    if not S.isAssetProp(name, kindName) then return inst end
-    local want = assetUri(value)
-    if not want or not assetLooksValid(want) then return inst end
-    local st = ctx.stats
-    st.assetsChecked = (st.assetsChecked or 0) + 1
-    local wantKey = assetKey(want)
-    do
-        local smp = ctx.assetSample
-        if not smp then smp = {}; ctx.assetSample = smp end
-        if #smp < 12 then smp[#smp + 1] = className .. "." .. name .. " = " .. string.sub(want, 1, 60) end
-    end
-    local function queue(prop)
-        local q = ctx.assetQ
-        if not q then q = {}; ctx.assetQ = q end
-        q[#q + 1] = {inst, className, prop, want}
-    end
-    if className == "MeshPart" and (name == "MeshId" or name == "MeshContent") then
-        local okM, cu = assetRead(inst, "MeshId")
-        if okM and cu and assetKey(cu) == wantKey then return inst end
-        st.assetsFixed = (st.assetsFixed or 0) + 1
-        local oldInst = inst
-        local newInst = S.setMeshId(ctx, inst, want)
-        if newInst ~= oldInst then S.copyPartProps(oldInst, newInst) end
-        inst = newInst
-        local okM2, cu2 = assetRead(inst, "MeshId")
-        if not (okM2 and cu2 and assetKey(cu2) == wantKey) then
-            if not assetForceWrite(inst, "MeshId", want) then queue("MeshId") end
-        end
-        return inst
-    end
-    local lastReadable
-    for _, cand in ipairs(assetCandidates(name)) do
-        local okR, cu = assetRead(inst, cand)
-        if okR then
-            lastReadable = cand
-            if cu and assetKey(cu) == wantKey then return inst end
-            if assetForceWrite(inst, cand, want) then
-                st.assetsFixed = (st.assetsFixed or 0) + 1
-                ctx.stats.propsSet = ctx.stats.propsSet + 1
-                return inst
-            end
-        end
-    end
-    if not lastReadable then
-        if assetForceWrite(inst, name, want) then
-            st.assetsFixed = (st.assetsFixed or 0) + 1
-            return inst
-        end
-    end
-    queue(lastReadable or name)
-    return inst
-end
--- Cek ulang setelah semua objek terpasang; yang masih beda dipaksa lagi.
-function S.phaseAssetVerify(ctx, progressFn)
-    local q = ctx.assetQ
-    if not q then return end
-    local n = #q
-    for k = 1, n do
-        local it = q[k]
-        local inst, prop, want = it[1], it[3], it[4]
-        local okR, cu = assetRead(inst, prop)
-        if okR and cu and assetKey(cu) == assetKey(want) then
-            ctx.stats.assetsLate = (ctx.stats.assetsLate or 0) + 1
-        elseif assetForceWrite(inst, prop, want) then
-            ctx.stats.assetsFixed = (ctx.stats.assetsFixed or 0) + 1
-        else
-            ctx.stats.assetsStill = (ctx.stats.assetsStill or 0) + 1
-            S.noteFail(ctx, it[2], prop, "aset tidak bisa dipasang (executor menolak tulis)")
-        end
-        if k % 100 == 0 then
-            if progressFn then progressFn(k, n) end
-            S.pace(true)
-        end
-    end
-    ctx.assetQ = nil
-end
-local function realizeNative(ctx, g, idx, className, inst, i, nameCol, lateCols, assetCols, an, ak, av)
-    g.inst[idx] = inst
-    ctx.stats.created = ctx.stats.created + 1
-    ctx.stats.native = (ctx.stats.native or 0) + 1
-    local ci = S.classInfo(ctx, className, inst)
+    if ctx.opts.RestoreAnchored == false then return 0 end
     local n = 0
-    if nameCol then n = 1; an[1], ak[1], av[1] = nameCol.name, nameCol.kname, nameCol.get(i) end
-    for k = 1, #lateCols do
-        local c = lateCols[k]
-        n = n + 1
-        an[n], ak[n], av[n] = c.name, c.kname, c.get(i)
+    for _, inst in ipairs(ctx.unanchored) do
+        if inst and inst.Parent then
+            pcall(setterP, inst, "Anchored", false)
+            n = n + 1
+            if n % 2000 == 0 then S.pace() end
+        end
     end
-    if n > 0 then inst = S.applyProps(ctx, inst, ci, an, ak, av, n, false, false) end
-    if ctx.repair and #assetCols > 0 then
-        for k = 1, #assetCols do
-            local c = assetCols[k]
-            local v = c.get(i)
-            if v ~= S.NIL and v ~= nil then
-                local before = inst
-                inst = S.repairAsset(ctx, inst, className, c.name, v, c.kname)
-                if inst ~= before then ctx.stats.meshRepaired = (ctx.stats.meshRepaired or 0) + 1 end
+    ctx.unanchored = {}
+    return n
+end
+local function wireRefsAndShared(ctx)
+    local hset = S.hset and S.hset()
+    for k = 1, ctx.nref do
+        local inst, prop, ref = ctx.refI[k], ctx.refN[k], ctx.refK[k]
+        local target = ctx.refMap and ctx.refMap[ref]
+        if inst and target then
+            if not pcall(setterP, inst, prop, target) and hset then
+                pcall(hset, inst, prop, target)
             end
         end
-    elseif className == "MeshPart" and #assetCols > 0 then
-        local okM, curMesh = pcall(getterP, inst, "MeshId")
-        if okM and curMesh == "" then
-            for k = 1, #assetCols do
-                local c = assetCols[k]
-                if c.name == "MeshId" or c.name == "MeshContent" then
-                    local v = c.get(i)
-                    if typeof(v) == "Content" then
-                        local okU, u = pcall(function() return v.Uri end)
-                        v = okU and u or nil
-                    end
-                    if type(v) == "string" and v ~= "" then
-                        ctx.stats.meshRepaired = (ctx.stats.meshRepaired or 0) + 1
-                        inst = S.setMeshId(ctx, inst, v)
-                        break
-                    end
-                end
+        if k % 2000 == 0 then S.pace() end
+    end
+    for k = 1, ctx.nss do
+        local inst, prop, md5 = ctx.ssI[k], ctx.ssN[k], ctx.ssK[k]
+        local bytes = ctx.sharedStrings and ctx.sharedStrings[md5]
+        if inst and bytes then
+            if not pcall(setterP, inst, prop, bytes) and hset then
+                pcall(hset, inst, prop, bytes)
             end
         end
+        if k % 2000 == 0 then S.pace() end
     end
-    g.inst[idx] = inst
-    if ctx.sl then
-        for k = 1, #assetCols do
-            local c = assetCols[k]
-            S.collectAsset(ctx, className, c.name, c.get(i))
-        end
-    end
-    postParts(ctx, inst, ci)
-    ctx.classCounts[className] = (ctx.classCounts[className] or 0) + 1
 end
-local function nativeBatch(ctx, model, cls, sel, nativeCols)
-    local m = #sel
-    local columns = {}
-    local nameParts = {}
-    for j = 1, m do
-        local sj = tostring(j)
-        nameParts[j] = string.pack("<I4", #sj) .. sj
-    end
-    columns[1] = {name = "Name", tid = 0x01, bytes = concat(nameParts)}
-    local sstrList, sstrMap = {}, {}
-    local function remap(old)
-        local nv = sstrMap[old]
-        if nv == nil then
-            nv = #sstrList
-            sstrList[#sstrList + 1] = {hash = model.sstrHash and model.sstrHash[old + 1], str = model.sstr[old + 1] or ""}
-            sstrMap[old] = nv
-        end
-        return nv
-    end
-    for _, c in ipairs(nativeCols) do
-        local bytes = c.slicer(sel, remap)
-        if bytes then columns[#columns + 1] = {name = c.name, tid = c.tid, bytes = bytes} end
-        S.pace()
-    end
-    local str = S.buildMini(cls.name, m, columns, sstrList)
-    local objs, why = S.nativeLoad(ctx, str)
-    if not objs then return nil, why end
-    local map, matched = {}, 0
-    for _, o in ipairs(objs) do
-        local okn, nm = pcall(function() return o.Name end)
-        local okc, cn = pcall(function() return o.ClassName end)
-        local k = okn and tonumber(nm) or nil
-        if k and okc and cn == cls.name and not map[k] then
-            map[k] = o
-            matched = matched + 1
-        else
-            pcall(o.Destroy, o)
-        end
-    end
-    if matched == 0 then return nil, "hasil engine tidak cocok" end
-    return map
-end
-local function fallbackContainer(ctx, className)
-    local okr, rs = pcall(game.GetService, game, "ReplicatedStorage")
-    if not okr or not rs then return nil end
-    local okf, ex = pcall(rs.FindFirstChild, rs, className)
-    if okf and ex and ex.ClassName == "Folder" then return ex end
-    local okn, f = pcall(Instance.new, "Folder")
-    if not okn or not f then return nil end
-    pcall(function() f.Name = className end)
-    pcall(f.SetAttribute, f, "RBXLImporter_Service", className)
-    if not pcall(function() f.Parent = rs end) then return nil end
-    ctx.fallbackServices[className] = true
-    return f
-end
-local function rootName(cls)
-    if cls.isService then return cls.name end
-    local ok = serviceInstance(cls.name, false)
-    if ok then return cls.name end
-    return nil
-end
-local function runBinary(ctx, model)
+local function runBinNativeBatch(ctx, model, targetParent, rootOverride, stats)
     local opts = ctx.opts
-    local g = {parent = model.parent, kids = model.kids, roots = model.roots, inst = {}, live = {}, included = {}}
-    ctx.classCounts = {}
-    local serviceCounts = {}
-    local ignored, missing = {}, {}
-    local emptySkipped = {}
-    ctx.emptySkipped = emptySkipped
-    for _, r in ipairs(model.roots) do
-        local cls = model.nodeClass[r]
-        local svcName = rootName(cls)
-        local selectName, svcInst, skipRoot
-        if svcName then
-            svcInst, _ = serviceInstance(svcName, false)
-            if not svcInst and not IGNORE_SERVICES[svcName] then
-                local rk = model.kids[r]
-                if rk and #rk > 0 then
-                    if opts.Services == nil or opts.Services[svcName] then
-                        svcInst, _ = serviceInstance(svcName, true)
-                    else
-                        skipRoot = true
-                    end
-                else
-                    skipRoot = true
-                    emptySkipped[#emptySkipped + 1] = svcName
-                end
+    if opts.NativeBatch == false or opts.Scripts == false or opts.Terrain == false then return false end
+    local nativeLoad = S.nativeLoad
+    local makeSlicer = S.makeSlicer
+    local buildMini = S.buildMini
+    if not (nativeLoad and makeSlicer and buildMini) then return false end
+    local total = model.count
+    if total == 0 or total > 40000 then return false end
+    local nodeClass, parentOf, kidsOf = model.nodeClass, model.parent, model.kids
+    local childrenMap = {}
+    local function hasExcluded(idx)
+        local cls = nodeClass[idx]
+        if not cls then return false end
+        local cname = cls.name
+        if IGNORE_SERVICES[cname] or PROTECTED_CLASSES[cname] then return true end
+        if cname == "Camera" and idx == rootOverride then return true end
+        local ks = kidsOf[idx]
+        if ks then
+            for _, c in ipairs(ks) do
+                if hasExcluded(c) then return true end
             end
-            if svcInst then
-                selectName = svcName
-            elseif IGNORE_SERVICES[svcName] then
-                ignored[svcName] = true
-            elseif not skipRoot then
-                if opts.Services == nil or opts.Services[svcName] then svcInst = fallbackContainer(ctx, svcName) end
-                if svcInst then selectName = svcName else missing[svcName] = true end
-            end
-        else
-            selectName = "Workspace"
         end
-        if selectName and (opts.Services == nil or opts.Services[selectName]) then
-            if svcInst then
-                g.inst[r] = svcInst
-                g.live[r] = true
-            end
-            local stack, sp = {r}, 1
-            local isWs = (selectName == "Workspace")
-            local count = 0
-            while sp > 0 do
-                local x = stack[sp]; stack[sp] = nil; sp = sp - 1
-                g.included[x] = true
-                count = count + 1
-                local kids = model.kids[x]
-                if kids then
-                    for _, c in ipairs(kids) do
-                        local cn = model.nodeClass[c].name
-                        if not dropClass(opts, cn, x == r and isWs and svcInst ~= nil) then
-                            sp = sp + 1; stack[sp] = c
-                        end
-                    end
-                end
-                if count % 20000 == 0 then S.pace() end
-            end
-            serviceCounts[selectName] = (serviceCounts[selectName] or 0) + count - ((svcInst and 1) or 0)
+        return false
+    end
+    local function collectSubtree(idx, out)
+        out[#out + 1] = idx
+        local ks = kidsOf[idx]
+        if ks then
+            for _, c in ipairs(ks) do collectSubtree(c, out) end
         end
     end
-    ctx.serviceCounts, ctx.ignoredServices, ctx.missingServices = serviceCounts, ignored, missing
-    local an, ak, av = {}, {}, {}
-    local totalIncluded = 0
-    for idx in pairs(g.included) do totalIncluded = totalIncluded + 1 end
-    local made = 0
-    local kindNames = S.binTypeNames
-    local BATCH = opts.NativeBatch or 150
-    ctx.nativeClassFail = ctx.nativeClassFail or {}
-    ctx.nativeAttempts, ctx.nativeSuccess = 0, 0
-    for _, cls in ipairs(model.classList) do
-        local refs = cls.refs
-        local inc = {}
-        for i = 0, cls.count - 1 do
-            if g.included[refs[i + 1] + 1] then inc[#inc + 1] = i end
-        end
-        if #inc > 0 then
-            local cols = S.binColumns(model, cls)
-            local use = {}
-            for _, c in ipairs(cols) do
-                if c.get then
-                    c.kname = kindNames[c.tid]
-                    use[#use + 1] = c
-                elseif not S.SKIP[c.name] then
-                    local key = cls.name .. "." .. c.name
-                    ctx.skippedProps = ctx.skippedProps or {}
-                    ctx.skippedProps[key] = c.unsupported and ("tipe 0x" .. format("%02x", c.tid) .. " tidak didukung") or ("rusak: " .. tostring(c.bad))
+    local batches = {}
+    local allCovered = true
+    local function planParent(pIdx, liveParent)
+        local ks = kidsOf[pIdx]
+        if not ks or #ks == 0 then return end
+        local run = {}
+        local function flushRun()
+            if #run == 0 then return end
+            local byClass, order = {}, {}
+            local bad = false
+            for _, idx in ipairs(run) do
+                local cls = nodeClass[idx]
+                if not cls then bad = true; break end
+                local cname = cls.name
+                if SCRIPT_CLASSES[cname] or cname == "MeshPart" or cname == "UnionOperation" or cname == "PartOperation" then
+                    bad = true; break
                 end
+                local g = byClass[cname]
+                if not g then g = {cls = cls, nodes = {}}; byClass[cname] = g; order[#order + 1] = cname end
+                g.nodes[#g.nodes + 1] = idx
             end
-            local nuse = #use
-            local pos = 1
-            local tryNative = (opts.Native ~= false) and not ctx.nativeDead and not cls.isService
-                and not NATIVE_SKIP_CLASS[cls.name] and not ctx.nativeClassFail[cls.name]
-            local nativeCols, lateCols, nameCol, assetCols = {}, {}, nil, {}
-            if tryNative then
-                local rule = S.assetRule and S.assetRule(cls.name)
-                for _, c in ipairs(use) do
-                    if c.name == "Name" then
-                        nameCol = c
-                    elseif c.tid == 0x13 or c.name == "Source" then
-                        lateCols[#lateCols + 1] = c
-                    elseif NATIVE_SKIP_PROP[c.name] then
-                    else
-                        local sl = c.slicer
-                        if sl == nil then sl = S.makeSlicer(c) or false; c.slicer = sl end
-                        if sl then
-                            nativeCols[#nativeCols + 1] = c
-                            if (rule and rule[c.name]) or (ctx.repair and S.isAssetProp(c.name, c.kname)) then assetCols[#assetCols + 1] = c end
-                        else
-                            lateCols[#lateCols + 1] = c
+            if not bad then
+                for _, cname in ipairs(order) do
+                    local g = byClass[cname]
+                    local slicers, sstrMap, sstrList = {}, {}, {}
+                    local okAll = true
+                    for _, pr in ipairs(g.cls.props) do
+                        if not S.SKIP[pr.name] and pr.name ~= "Tags" and pr.name ~= "AttributesSerialize" and pr.name ~= "CollisionGroup" then
+                            local col = {tid = pr.tid, cb = pr.chunk.comp == 0 and model.bin.fb or S.decompress(model.bin.fb, pr.chunk.off, pr.chunk.len, pr.chunk.unc), p0 = pr.head, n = g.cls.count}
+                            if pr.chunk.comp ~= 0 then col.p0 = pr.head end
+                            local sl = makeSlicer(col)
+                            if not sl then okAll = false; break end
+                            slicers[#slicers + 1] = {name = pr.name, tid = pr.tid, slice = sl}
                         end
                     end
-                end
-                if #nativeCols == 0 then tryNative = false end
-            end
-            if tryNative then
-                while pos <= #inc and tryNative do
-                    local last = math.min(pos + BATCH - 1, #inc)
-                    local sel = {}
-                    for p = pos, last do sel[#sel + 1] = inc[p] end
-                    ctx.nativeAttempts = ctx.nativeAttempts + 1
-                    local map, why = nativeBatch(ctx, model, cls, sel, nativeCols)
-                    if map then
-                        ctx.nativeSuccess = ctx.nativeSuccess + 1
-                        ctx.stats.nativeBatches = (ctx.stats.nativeBatches or 0) + 1
-                        for j = 1, #sel do
-                            local i = sel[j]
-                            local idx = refs[i + 1] + 1
-                            local inst = map[j]
-                            if inst then
-                                realizeNative(ctx, g, idx, cls.name, inst, i, nameCol, lateCols, assetCols, an, ak, av)
-                            else
-                                ctx.stats.nativeFallback = (ctx.stats.nativeFallback or 0) + 1
-                                local n = 0
-                                for k = 1, nuse do
-                                    local c = use[k]
-                                    n = n + 1
-                                    an[n], ak[n], av[n] = c.name, c.kname, c.get(i)
-                                end
-                                realize(ctx, g, idx, cls.name, an, ak, av, n, false)
+                    if okAll then
+                        local sel = {}
+                        for k, idx in ipairs(g.nodes) do
+                            local sub = {}
+                            collectSubtree(idx, sub)
+                            for _, sidx in ipairs(sub) do
+                                if nodeClass[sidx] ~= g.cls then okAll = false; break end
                             end
-                            made = made + 1
+                            if not okAll then break end
+                            local localIdx
+                            for r = 1, g.cls.count do
+                                if g.cls.refs[r] + 1 == idx then localIdx = r - 1; break end
+                            end
+                            if not localIdx then okAll = false; break end
+                            sel[k] = localIdx
                         end
-                        progress("BUAT", 10 + 50 * (made / (totalIncluded > 0 and totalIncluded or 1)), cls.name)
-                        S.pace()
-                        pos = last + 1
-                    else
-                        ctx.nativeClassFail[cls.name] = true
-                        ctx.nativeWhy = why
-                        tryNative = false
-                        if ctx.nativeSuccess == 0 and (why == "writefile/getcustomasset tidak tersedia" or ctx.nativeAttempts >= 3) then
-                            ctx.nativeDead = true
-                        end
-                    end
-                end
-            end
-            for p = pos, #inc do
-                local i = inc[p]
-                local idx = refs[i + 1] + 1
-                local n = 0
-                for k = 1, nuse do
-                    local c = use[k]
-                    n = n + 1
-                    an[n] = c.name
-                    ak[n] = c.kname
-                    av[n] = c.get(i)
-                end
-                local isRootMapped = g.live[idx] and g.inst[idx] ~= nil and model.parent[idx] == 0
-                if not (isRootMapped and opts.ApplyServiceProps == false) then
-                    realize(ctx, g, idx, cls.name, an, ak, av, n, false)
-                end
-                made = made + 1
-                if made % 8 == 0 then
-                    progress("BUAT", 10 + 50 * (made / (totalIncluded > 0 and totalIncluded or 1)), cls.name)
-                    S.pace()
-                end
-            end
-        end
-        cls.refs_done = true
-    end
-    ctx.nativeTierName = ctx.nativeTier
-    progress("PASANG", 60, "")
-    S.pace(true)
-    phaseAttach(ctx, g)
-    progress("REF", 90, "")
-    phaseRefs(ctx, g, function(key)
-        if key < 0 then return nil end
-        local idx = key + 1
-        if g.included[idx] then return g.inst[idx] end
-        return nil
-    end)
-    return g
-end
-local XML_HEADER = '<roblox xmlns:xmime="http://www.w3.org/2005/05/xmlmime" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:noNamespaceSchemaLocation="http://www.roblox.com/roblox.xsd" version="4">'
-local function runXml(ctx, data)
-    local opts = ctx.opts
-    local g = {parent = {}, kids = {}, roots = {}, inst = {}, live = {}, included = {}}
-    ctx.classCounts = {}
-    local refMap = {}
-    local rootSel = {}
-    local serviceCounts, ignored, missing = {}, {}, {}
-    local count = 0
-    local ssMap
-    local BATCH = opts.NativeBatch or 150
-    ctx.nativeClassFail = ctx.nativeClassFail or {}
-    ctx.nativeAttempts, ctx.nativeSuccess = 0, 0
-    local pending = {}
-    local an, ak, av = {}, {}, {}
-    local function nativeOk(class)
-        return (opts.Native ~= false) and not ctx.nativeDead and not NATIVE_SKIP_CLASS[class] and not ctx.nativeClassFail[class]
-    end
-    local function flushPending()
-        if #pending == 0 then return end
-        local groups, order = {}, {}
-        for _, it in ipairs(pending) do
-            local gr = groups[it.class]
-            if not gr then gr = {}; groups[it.class] = gr; order[#order + 1] = it.class end
-            gr[#gr + 1] = it
-        end
-        pending = {}
-        for _, cname in ipairs(order) do
-            local items = groups[cname]
-            local done = false
-            if nativeOk(cname) then
-                ctx.nativeAttempts = ctx.nativeAttempts + 1
-                local parts = {XML_HEADER}
-                for j, it in ipairs(items) do
-                    parts[#parts + 1] = '<Item class="' .. cname .. '" referent="RBX' .. j .. '"><Properties><string name="Name">' .. j .. '</string>' .. it.raw .. '</Properties></Item>'
-                end
-                parts[#parts + 1] = "</roblox>"
-                local objs, why = S.nativeLoad(ctx, concat(parts), "rbxmx")
-                if objs then
-                    local map, matched = {}, 0
-                    for _, o in ipairs(objs) do
-                        local okn, nm = pcall(function() return o.Name end)
-                        local okc, cn = pcall(function() return o.ClassName end)
-                        local k = okn and tonumber(nm) or nil
-                        if k and okc and cn == cname and not map[k] then map[k] = o; matched = matched + 1 else pcall(o.Destroy, o) end
-                    end
-                    if matched > 0 then
-                        done = true
-                        ctx.nativeSuccess = ctx.nativeSuccess + 1
-                        ctx.stats.nativeBatches = (ctx.stats.nativeBatches or 0) + 1
-                        for j, it in ipairs(items) do
-                            local inst = map[j]
-                            if inst then
-                                g.inst[it.idx] = inst
-                                ctx.stats.created = ctx.stats.created + 1
-                                ctx.stats.native = (ctx.stats.native or 0) + 1
-                                local ci = S.classInfo(ctx, cname, inst)
-                                local n = 0
-                                for k = 1, it.n do
-                                    local nm = it.names[k]
-                                    if nm == "Name" or nm == "Source" or it.kinds[k] == "Referent" then
-                                        n = n + 1
-                                        an[n], ak[n], av[n] = nm, it.kinds[k], it.vals[k]
-                                    else
-                                        if ctx.repair then
-                                            inst = S.repairAsset(ctx, inst, cname, nm, it.vals[k], it.kinds[k])
+                        if okAll and #sel > 0 then
+                            local colsOut = {}
+                            for _, sc in ipairs(slicers) do
+                                local bytes
+                                if sc.tid == 0x1c then
+                                    bytes = sc.slice(sel, function(oldId)
+                                        local s = model.sstr[oldId + 1]
+                                        if not s then return 0 end
+                                        local id = sstrMap[s]
+                                        if not id then
+                                            id = #sstrList
+                                            sstrMap[s] = id
+                                            sstrList[id + 1] = {str = s}
                                         end
-                                        if ctx.sl then S.collectAsset(ctx, cname, nm, it.vals[k]) end
-                                    end
+                                        return id
+                                    end)
+                                else
+                                    bytes = sc.slice(sel)
                                 end
-                                g.inst[it.idx] = inst
-                                if n > 0 then g.inst[it.idx] = S.applyProps(ctx, inst, ci, an, ak, av, n, true, false) end
-                                postParts(ctx, g.inst[it.idx], ci)
-                                ctx.classCounts[cname] = (ctx.classCounts[cname] or 0) + 1
+                                if not bytes then okAll = false; break end
+                                colsOut[#colsOut + 1] = {name = sc.name, tid = sc.tid, bytes = bytes}
+                            end
+                            if okAll then
+                                batches[#batches + 1] = {className = cname, count = #sel, cols = colsOut, sstr = sstrList, parent = liveParent, nodes = g.nodes}
                             else
-                                ctx.stats.nativeFallback = (ctx.stats.nativeFallback or 0) + 1
-                                realize(ctx, g, it.idx, cname, it.names, it.kinds, it.vals, it.n, true)
+                                bad = true
                             end
                         end
-                    else
-                        why = "hasil engine tidak cocok"
                     end
-                end
-                if not done then
-                    ctx.nativeClassFail[cname] = true
-                    ctx.nativeWhy = why
-                    if ctx.nativeSuccess == 0 and (why == "writefile/getcustomasset tidak tersedia" or ctx.nativeAttempts >= 3) then ctx.nativeDead = true end
+                    if not okAll then bad = true; break end
                 end
             end
-            if not done then
-                for _, it in ipairs(items) do realize(ctx, g, it.idx, cname, it.names, it.kinds, it.vals, it.n, true) end
+            if bad then
+                allCovered = false
+                for _, idx in ipairs(run) do
+                    local cls = nodeClass[idx]
+                    local okC, inst = pcall(Instance.new, cls.name)
+                    if okC and inst then
+                        childrenMap[idx] = inst
+                        pcall(function() inst.Parent = liveParent end)
+                    end
+                    planParent(idx, inst)
+                end
             end
+            run = {}
+        end
+        for _, c in ipairs(ks) do
+            if hasExcluded(c) then
+                flushRun()
+                allCovered = false
+            else
+                run[#run + 1] = c
+            end
+        end
+        flushRun()
+    end
+    for _, r in ipairs(model.roots) do
+        local cls = nodeClass[r]
+        if cls then
+            local liveP = rootOverride and targetParent or serviceInstance(cls.name, true)
+            if liveP then planParent(r, liveP) else allCovered = false end
+        end
+    end
+    if #batches == 0 then return false end
+    local okRun, err = pcall(function()
+        for bi, b in ipairs(batches) do
             S.pace()
-        end
-    end
-    local handlers = {}
-    local dataLen = #data
-    handlers.wantRaw = nativeOk
-    handlers.item = function(class, ref, parentIdx, pn, pk, pv, np, pos, raw, rawBad)
-        count = count + 1
-        local idx = count
-        g.parent[idx] = parentIdx
-        if parentIdx == 0 then
-            g.roots[#g.roots + 1] = idx
-        else
-            local k = g.kids[parentIdx]
-            if not k then k = {}; g.kids[parentIdx] = k end
-            k[#k + 1] = idx
-        end
-        local incl, selectName
-        if parentIdx == 0 then
-            local svcInst, why = serviceInstance(class)
-            if svcInst then
-                selectName = class
-                if opts.Services == nil or opts.Services[selectName] then
-                    g.inst[idx] = svcInst
-                    g.live[idx] = true
-                    incl = true
-                end
-            elseif why == "ignored" then
-                ignored[class] = true
-            elseif why == "missing" and not SCRIPT_CLASSES[class] and class ~= "Model" and class ~= "Folder" and not pcall(Instance.new, class) then
-                local fb = (opts.Services == nil or opts.Services[class]) and fallbackContainer(ctx, class) or nil
-                if fb then
-                    selectName = class
-                    g.inst[idx] = fb
-                    g.live[idx] = true
-                    incl = true
-                else
-                    missing[class] = true
-                end
-            else
-                selectName = "Workspace"
-                if (opts.Services == nil or opts.Services["Workspace"]) and not dropClass(opts, class, false) then incl = true end
-            end
-            rootSel[idx] = selectName
-        else
-            local pRoot = g.parent[parentIdx] == 0
-            local isWs = pRoot and rootSel[parentIdx] == "Workspace" and g.live[parentIdx] == true
-            incl = g.included[parentIdx] and not dropClass(opts, class, isWs)
-            rootSel[idx] = rootSel[parentIdx]
-        end
-        g.included[idx] = incl and true or false
-        if incl then
-            if ref then refMap[ref] = idx end
-            if g.live[idx] and parentIdx == 0 then
-                if opts.ApplyServiceProps ~= false then realize(ctx, g, idx, class, pn, pk, pv, np, true) end
-            elseif raw and not rawBad and nativeOk(class) then
-                local cn, ck, cv = {}, {}, {}
-                for i = 1, np do cn[i], ck[i], cv[i] = pn[i], pk[i], pv[i] end
-                pending[#pending + 1] = {idx = idx, class = class, raw = raw, n = np, names = cn, kinds = ck, vals = cv}
-                if #pending >= BATCH then flushPending() end
-            else
-                realize(ctx, g, idx, class, pn, pk, pv, np, true)
-            end
-            if rootSel[idx] then
-                local isMappedRoot = g.live[idx] and parentIdx == 0
-                serviceCounts[rootSel[idx]] = (serviceCounts[rootSel[idx]] or 0) + (isMappedRoot and 0 or 1)
-            end
-        end
-        if count % 8 == 0 then
-            progress("BUAT", 5 + 55 * ((pos or 0) / dataLen), class)
-            S.pace()
-        end
-        return idx
-    end
-    handlers.sharedStrings = function(map) ssMap = map end
-    S.xmlWalk(data, handlers)
-    flushPending()
-    ctx.serviceCounts, ctx.ignoredServices, ctx.missingServices = serviceCounts, ignored, missing
-    progress("PASANG", 60, "")
-    S.pace(true)
-    phaseAttach(ctx, g)
-    progress("REF", 90, "")
-    phaseSharedStrings(ctx, ssMap)
-    phaseRefs(ctx, g, function(key)
-        local idx = refMap[key]
-        if idx and g.included[idx] then return g.inst[idx] end
-        return nil
-    end)
-    return g
-end
-local function sortedServiceList(counts)
-    local list = {}
-    for name, c in pairs(counts or {}) do list[#list + 1] = {name = name, count = c} end
-    sort(list, function(a, b)
-        if a.count ~= b.count then return a.count > b.count end
-        return a.name < b.name
-    end)
-    return list
-end
-S.sortedServiceList = sortedServiceList
-function S.buildReport(res)
-    local L = {}
-    local function add(s) L[#L + 1] = s end
-    add("RBXL IMPORT REPORT")
-    add(string.rep("=", 44))
-    add("File       : " .. tostring(res.fileName or "?"))
-    add("Format     : " .. tostring(res.format or "?") .. (res.compression and (" / " .. res.compression) or ""))
-    add("Status     : " .. (res.cancelled and "DIBATALKAN" or (res.ok and "SELESAI" or ("GAGAL - " .. tostring(res.err)))))
-    add(format("Durasi     : %.1f detik", res.seconds or 0))
-    add("")
-    add(format("Instance dibuat      : %d", res.created or 0))
-    add(format("Digabung ke existing : %d  (Terrain/StarterPlayerScripts/dll)", res.merged or 0))
-    add(format("Placeholder (Folder) : %d  (class tidak ada di client ini)", res.placeholders or 0))
-    add(format("Terpasang ke game    : %d", res.attached or 0))
-    add(format("Properti terpasang   : %d", res.propsSet or 0))
-    add(format("Properti gagal       : %d", res.propsFailed or 0))
-    add(format("Script / Tags / Attr : %d / %d / %d", res.scripts or 0, res.tags or 0, res.attrs or 0))
-    add(format("Ref terpasang/hilang : %d / %d", res.refsSet or 0, res.refsMissing or 0))
-    if (res.native or 0) > 0 then
-        add(format("Jalur engine (native): %d instance, %d batch via %s | cadangan Lua %d", res.native, res.nativeBatches or 0, tostring(res.nativeTier), res.nativeFallback or 0))
-    elseif res.nativeDead then
-        add("Jalur engine (native): TIDAK TERSEDIA di executor ini (" .. tostring(res.nativeWhy) .. ") -> semua lewat jalur Lua")
-    end
-    if res.sl then
-        add(format("Studio Lite          : terdeteksi | UI script %d (polos %d, gagal %d) | Source langsung %d", res.slInjected or 0, res.slPlain or 0, res.slFailed or 0, res.scriptsDirect or 0))
-        local h = res.hooks
-        add(format("Hook editor          : %s", h and (h.skipped and "sudah terpasang sebelumnya" or ("namecall=" .. tostring(h.namecall) .. " require=" .. tostring(h.require))) or "tidak terpasang"))
-        add(format("Aset ke server SL    : %d  | Part di-Anchor (SL_Anchored): %d", res.assetsLoaded or 0, res.slAnchored or 0))
-    else
-        add("Studio Lite          : tidak terdeteksi (StudioLiteFolder tidak ada) - source hanya via Script.Source")
-    end
-    if res.emptySkipped and #res.emptySkipped > 0 then
-        add(format("Service kosong dilewati (belum ada di client, tidak ada isi untuk dipasang): %d", #res.emptySkipped))
-    end
-    add(format("Isi script           : %d script | %d byte source dibaca utuh dari file | class+nama kembar: %d", res.scripts or 0, res.srcBytes or 0, res.dupKeys or 0))
-    if (res.scriptNodes or 0) > 0 then
-        add(format("Audit script         : di file %d | Source tertulis %d | terbaca-balik SAMA PERSIS %d | beda %d | tanpa properti Source di file %d",
-            res.scriptNodes or 0, res.scripts or 0, res.srcVerified or 0, res.srcMismatch or 0, math.max(0, (res.scriptNodes or 0) - (res.scripts or 0))))
-        if res.srcHow and next(res.srcHow) then
-            local hows = {}
-            for k, v in pairs(res.srcHow) do hows[#hows + 1] = k .. "=" .. v end
-            table.sort(hows)
-            add("  cara tulis Source   : " .. concat(hows, ", "))
-        end
-        if (res.srcMismatch or 0) > 0 then
-            add(format("  PERHATIAN: %d script isinya BEDA saat dibaca balik dari Script.Source (source utuh dari file tetap ada di registri / editor Studio Lite)", res.srcMismatch))
-        end
-    end
-    if (res.slShort or 0) > 0 then
-        add(format("  PERHATIAN: %d TextBox editor menampilkan source lebih pendek dari aslinya (source utuh tetap di registri):", res.slShort))
-        for _, sline in ipairs(res.shortList or {}) do add("    " .. sline) end
-    end
-    if (res.meshRepaired or 0) > 0 then add(format("Mesh dipasang ulang via Lua : %d", res.meshRepaired)) end
-    if (res.assetsChecked or 0) > 0 then add(format("Aset (Mesh/Texture/Decal/Sound) dicek/diperbaiki/masih gagal : %d / %d / %d", res.assetsChecked, res.assetsFixed or 0, res.assetsStill or 0)) end
-    if res.mappedAlt and next(res.mappedAlt) then
-        for k, v in pairs(res.mappedAlt) do add("  catatan: service " .. k .. " dipetakan ke " .. v .. " (properti service dilewati)") end
-    end
-    add("")
-    add("PER SERVICE")
-    for _, e in ipairs(res.services or {}) do add(format("  %-24s %d", e.name, e.count)) end
-    if res.ignoredList and #res.ignoredList > 0 then add("  dilewati (tidak relevan): " .. concat(res.ignoredList, ", ")) end
-    if res.fallbackList and #res.fallbackList > 0 then add("  service tidak ada di client -> dipindah ke ReplicatedStorage.<nama>: " .. concat(res.fallbackList, ", ")) end
-    if res.missingList and #res.missingList > 0 then add("  TIDAK ADA di client ini : " .. concat(res.missingList, ", ")) end
-    if res.failList and #res.failList > 0 then
-        add("")
-        add("PROPERTI GAGAL (terbanyak)")
-        for i, f in ipairs(res.failList) do
-            if i > 40 then add("  ... +" .. (#res.failList - 40) .. " lainnya"); break end
-            add(format("  %5dx %s  -> %s", f.n, f.key, f.err))
-        end
-    end
-    if res.skipped and next(res.skipped) then
-        add("")
-        add("KOLOM DILEWATI")
-        local keys = {}
-        for k in pairs(res.skipped) do keys[#keys + 1] = k end
-        sort(keys)
-        for i, k in ipairs(keys) do
-            if i > 30 then break end
-            add("  " .. k .. " : " .. res.skipped[k])
-        end
-    end
-    if res.placeholderClasses and next(res.placeholderClasses) then
-        add("")
-        add("CLASS TIDAK DIKENAL (diganti Folder)")
-        for k, v in pairs(res.placeholderClasses) do add(format("  %-28s %d", k, v)) end
-    end
-    return concat(L, "\n")
-end
-function S.runImport(data, opts)
-    opts = opts or {}
-    if type(data) == "table" then
-        local holder = data
-        data = holder.data
-        holder.data = nil
-    end
-    local t0 = clock()
-    local ctx = S.newCtx(opts)
-    local result = {ok = false, fileName = opts.FileName}
-    sess = {
-        budget = opts.Budget or 0.010,
-        cancel = opts.Cancel,
-        yield = opts.Yield,
-        sliceStart = clock(),
-        stage = "BACA", pct = 0, detail = "",
-    }
-    sess.report = function()
-        if opts.OnProgress then pcall(opts.OnProgress, sess.stage, sess.pct, sess.detail) end
-    end
-    ctx.repair = (opts.RepairAssets ~= false)
-    if opts.StudioLite ~= false then ctx.sl = S.slEnv() end
-    if ctx.sl then
-        local okh, hs = pcall(S.installHooks)
-        ctx.hooks = okh and hs or nil
-    end
-    local g
-    local ok, err = pcall(function()
-        progress("BACA", 0, "")
-        local fmt = S.detectFormat(sub(data, 1, 600))
-        if not fmt then error("Format file tidak dikenali (bukan .rbxl/.rbxlx/.rbxm/.rbxmx)", 0) end
-        result.format = fmt
-        if fmt == "binary" then
-            local fb = buffer.fromstring(data)
-            local flen = #data
-            data = nil
-            local bin = S.binOpen(fb, flen)
-            result.compression = bin.compression
-            progress("BACA", 2, "struktur")
-            S.pace(true)
-            local model = S.binLoad(bin)
-            progress("BACA", 10, "")
-            S.pace(true)
-            g = runBinary(ctx, model)
-            result.skipped = ctx.skippedProps
-        else
-            result.compression = "XML"
-            g = runXml(ctx, data)
-        end
-        progress("SCRIPT", 93, "")
-        S.phaseScripts(ctx, function(i, n) progress("SCRIPT", 93 + 3 * (i / n), tostring(i) .. "/" .. tostring(n)) end)
-        progress("ASET", 95, "")
-        S.phaseAssetVerify(ctx, function(i, n) progress("ASET", 95 + (i / n), tostring(i) .. "/" .. tostring(n)) end)
-        progress("ASET", 96, "")
-        S.phaseAssets(ctx, function(i, n) progress("ASET", 96 + 2 * (i / n), tostring(i) .. "/" .. tostring(n)) end)
-        progress("PULIH", 98, "")
-        restoreAnchors(ctx)
-        progress("SELESAI", 100, "")
-    end)
-    local cancelled = (not ok) and err == CANCEL
-    if sess then sess.finishing = true end
-    pcall(restoreAnchors, ctx)
-    result.ok = ok
-    result.cancelled = cancelled
-    if not ok and not cancelled then result.err = tostring(err) end
-    result.seconds = clock() - t0
-    local st = ctx.stats
-    result.created, result.merged, result.placeholders = st.created, st.merged, st.placeholders
-    result.attached, result.propsSet, result.propsFailed = st.attached or 0, st.propsSet, st.propsFailed
-    result.scripts, result.tags, result.attrs = st.scripts, st.tags, st.attrs
-    result.refsSet, result.refsMissing = st.refsSet or 0, st.refsMissing or 0
-    result.parentFail = st.parentFail or 0
-    result.sl = ctx.sl ~= nil
-    result.slInjected, result.slPlain, result.slFailed = st.slInjected or 0, st.slPlain or 0, st.slFailed or 0
-    result.scriptsDirect, result.assetsLoaded, result.slAnchored = st.scriptsDirect or 0, st.assetsLoaded or 0, st.slAnchored or 0
-    result.srcBytes, result.dupKeys, result.slShort = st.srcBytes or 0, st.dupKeys or 0, st.slShort or 0
-    result.scriptNodes, result.srcVerified, result.srcMismatch = st.scriptNodes or 0, st.srcVerified or 0, st.srcMismatch or 0
-    result.srcHow = ctx.srcHow
-    result.shortList, result.meshRepaired = ctx.shortList, st.meshRepaired or 0
-    result.assetsChecked, result.assetsFixed, result.assetsStill = st.assetsChecked or 0, st.assetsFixed or 0, st.assetsStill or 0
-    result.assetSample, result.contentCode = ctx.assetSample, S.contentCode
-    result.emptySkipped = ctx.emptySkipped
-    result.hooks = ctx.hooks
-    result.fallbackList = {}
-    for k in pairs(ctx.fallbackServices or {}) do result.fallbackList[#result.fallbackList + 1] = k end
-    sort(result.fallbackList)
-    result.native, result.nativeBatches, result.nativeFallback = st.native or 0, st.nativeBatches or 0, st.nativeFallback or 0
-    result.nativeTier, result.nativeWhy, result.nativeDead = ctx.nativeTier, ctx.nativeWhy, ctx.nativeDead
-    result.mappedAlt = ctx.mappedAlt
-    result.services = sortedServiceList(ctx.serviceCounts)
-    result.ignoredList, result.missingList = {}, {}
-    for k in pairs(ctx.ignoredServices or {}) do result.ignoredList[#result.ignoredList + 1] = k end
-    for k in pairs(ctx.missingServices or {}) do result.missingList[#result.missingList + 1] = k end
-    sort(result.ignoredList); sort(result.missingList)
-    result.failList = ctx.failList
-    sort(result.failList, function(a, b) return a.n > b.n end)
-    result.placeholderClasses = ctx.placeholdersByClass
-    result.classCounts = ctx.classCounts
-    result.report = S.buildReport(result)
-    sess = nil
-    return result
-end
-function S.runAnalyze(data, opts)
-    opts = opts or {}
-    if type(data) == "table" then
-        local holder = data
-        data = holder.data
-        holder.data = nil
-    end
-    sess = {budget = opts.Budget or 0.010, cancel = opts.Cancel, yield = opts.Yield, sliceStart = clock(), stage = "ANALISA", pct = 0, detail = ""}
-    sess.report = function() if opts.OnProgress then pcall(opts.OnProgress, "ANALISA", sess.pct, "") end end
-    local info = {size = #data}
-    local ok, err = pcall(function()
-        local fmt = S.detectFormat(sub(data, 1, 600))
-        if not fmt then error("Format file tidak dikenali", 0) end
-        info.format = fmt
-        if fmt == "binary" then
-            local fb = buffer.fromstring(data)
-            local flen = #data
-            data = nil
-            local bin = S.binOpen(fb, flen)
-            info.compression = bin.compression
-            info.version = bin.version
-            info.instCount = bin.instCount
-            info.classCount = bin.classCount
-            local model = S.binLoad(bin)
-            info.isPlace = false
-            local svc, classCounts = {}, {}
-            local scripts, parts = 0, 0
-            for _, cls in ipairs(model.classList) do
-                classCounts[cls.name] = (classCounts[cls.name] or 0) + cls.count
-                if SCRIPT_CLASSES[cls.name] then scripts = scripts + cls.count end
-                if PART_CLASSES[cls.name] then parts = parts + cls.count end
-            end
-            local rootOf = {}
-            local parent = model.parent
-            local ignoredList = {}
-            for idx in pairs(model.nodeClass) do
-                if not rootOf[idx] then
-                    local path, x = {}, idx
-                    while x ~= 0 and not rootOf[x] and parent[x] ~= 0 and parent[x] ~= nil do
-                        path[#path + 1] = x
-                        x = parent[x]
+            local mini = buildMini(b.className, b.count, b.cols, b.sstr)
+            local loaded = nativeLoad(ctx, mini, "rbxm")
+            if not loaded or #loaded ~= b.count then
+                for k, idx in ipairs(b.nodes) do
+                    local inst = loaded and loaded[k]
+                    if not inst then
+                        local okN, ni = pcall(Instance.new, b.className)
+                        if okN then inst = ni end
                     end
-                    local r = rootOf[x] or x
-                    rootOf[x] = r
-                    for _, p in ipairs(path) do rootOf[p] = r end
-                end
-            end
-            local perRoot = {}
-            for idx, r in pairs(rootOf) do perRoot[r] = (perRoot[r] or 0) + 1 end
-            for r, c in pairs(perRoot) do
-                local cls = model.nodeClass[r]
-                if cls then
-                    local name = cls.name
-                    local isSvc = cls.isService or (serviceInstance(name, false) ~= nil)
-                    if isSvc then info.isPlace = true end
-                    local entry = svc[name]
-                    if not entry then
-                        entry = {name = name, count = 0, service = isSvc, ignored = IGNORE_SERVICES[name] == true}
-                        svc[name] = entry
+                    if inst then
+                        childrenMap[idx] = inst
+                        pcall(function() inst.Parent = b.parent end)
                     end
-                    entry.count = entry.count + c - (isSvc and 1 or 0)
-                    if not isSvc then entry.loose = true end
+                end
+            else
+                for k, idx in ipairs(b.nodes) do
+                    local inst = loaded[k]
+                    childrenMap[idx] = inst
+                    pcall(function() inst.Parent = b.parent end)
+                    stats.created = stats.created + 1
                 end
             end
-            info.services = {}
-            for _, e in pairs(svc) do info.services[#info.services + 1] = e end
-            sort(info.services, function(a, b) if a.count ~= b.count then return a.count > b.count end return a.name < b.name end)
-            info.scripts, info.parts, info.classCounts = scripts, parts, classCounts
-            info.meta = model.meta
-            info.total = model.count
-        else
-            info.compression = "XML"
-            local sc = S.xmlScan(data)
-            info.total = sc.total
-            info.classCount = 0
-            for _ in pairs(sc.classes) do info.classCount = info.classCount + 1 end
-            info.instCount = sc.total
-            local scripts, parts = 0, 0
-            for cn, c in pairs(sc.classes) do
-                if SCRIPT_CLASSES[cn] then scripts = scripts + c end
-                if PART_CLASSES[cn] then parts = parts + c end
-            end
-            info.scripts, info.parts, info.classCounts = scripts, parts, sc.classes
-            local svc = {}
-            info.isPlace = false
-            for _, r in ipairs(sc.roots) do
-                local isSvc = serviceInstance(r.class) ~= nil
-                if isSvc then info.isPlace = true end
-                local e = svc[r.class]
-                if not e then
-                    e = {name = r.class, count = 0, service = isSvc, ignored = IGNORE_SERVICES[r.class] == true}
-                    svc[r.class] = e
-                end
-                e.count = e.count + r.count - (isSvc and 1 or 0)
-                if not isSvc then e.loose = true end
-            end
-            info.services = {}
-            for _, e in pairs(svc) do info.services[#info.services + 1] = e end
-            sort(info.services, function(a, b) if a.count ~= b.count then return a.count > b.count end return a.name < b.name end)
+            progress("import", 0.1 + 0.65 * (bi / #batches), format("Batch %s (%d)", b.className, b.count))
         end
     end)
-    sess = nil
-    if not ok then
-        info.err = (err == CANCEL) and "dibatalkan" or tostring(err)
+    if not okRun then return false, err end
+    ctx.binChildrenMap = childrenMap
+    return allCovered
+end
+local function runBinFallback(ctx, model, targetParent, rootOverride, stats)
+    local opts = ctx.opts
+    local nodeClass, parentOf, kidsOf = model.nodeClass, model.parent, model.kids
+    local colsByClass = {}
+    for _, cls in ipairs(model.classList) do
+        colsByClass[cls.id] = S.binColumns(model, cls)
     end
-    return info
-end
-end
-local M = {}
-M.version = "1.0"
-M.EXT = {rbxl = true, rbxlx = true}
-M.EXT_MODEL = {rbxm = true, rbxmx = true}
-M.BLOCKED = {rbxm = true, rbxmx = true}
-function M.analyze(data, opts) return S.runAnalyze(data, opts) end
-function M.import(data, opts)
-    local fname = opts and opts.FileName
-    if fname then
-        local ext = string.match(tostring(fname), "%.(%w+)$")
-        if opts.AllowModel then
-            if ext and not M.EXT_MODEL[string.lower(ext)] then
-                return {ok = false, err = "format ." .. string.lower(ext) .. " bukan model (hanya .rbxm / .rbxmx)"}
+    local instByNode = {}
+    local ciByNode = {}
+    local refMap = {}
+    ctx.refMap = refMap
+    local function resolveParent(idx)
+        local p = parentOf[idx]
+        if not p or p == 0 then
+            if rootOverride then return targetParent end
+            local cls = nodeClass[idx]
+            if cls then
+                local svc = serviceInstance(cls.name, true)
+                return svc
             end
-        elseif ext and M.BLOCKED[string.lower(ext)] then
-            return {ok = false, err = "format ." .. string.lower(ext) .. " diblokir (hanya .rbxl / .rbxlx)"}
+            return targetParent
         end
+        return instByNode[p]
     end
-    return S.runImport(data, opts)
-end
-M.buildReport = S.buildReport
-function M.scanFiles(dirs, maxDepth, extSet)
-    maxDepth = maxDepth or 2
-    local exts = extSet or M.EXT
-    local out, seen = {}, {}
-    local function visit(dir, depth)
-        local lf = S.X.listfiles or listfiles
-        if not lf then return end
-        local ok, list = pcall(lf, dir)
-        if not ok or type(list) ~= "table" then return end
-        for _, p in ipairs(list) do
-            local isFolder = false
-            local isf = S.X.isfolder or isfolder
-            if isf then
-                local okf, f = pcall(isf, p)
-                if okf and f then isFolder = true end
-            end
-            if isFolder then
-                if depth < maxDepth then visit(p, depth + 1) end
-            else
-                local ext = string.match(p, "%.(%w+)$")
-                if ext and exts[string.lower(ext)] and not seen[p] then
-                    seen[p] = true
-                    out[#out + 1] = {path = p, name = string.match(p, "([^/\\]+)$") or p, ext = string.lower(ext)}
-                end
-            end
-        end
-    end
-    for _, d in ipairs(dirs) do visit(d, 0) end
-    table.sort(out, function(a, b) return string.lower(a.name) < string.lower(b.name) end)
-    return out
-end
-function M.readFile(path)
-    local rf = S.X.readfile or readfile
-    if not rf then return nil, "readfile tidak tersedia di executor ini" end
-    local ok, data = pcall(rf, path)
-    if ok and type(data) == "string" then return data end
-    return nil, tostring(data)
-end
-function M.setEnv(t)
-    for k, v in pairs(t or {}) do
-        if type(v) == "function" then S.X[k] = v end
-    end
-end
-M.S = S
-return M
-end)()
-pcall(function()
-    RBXLImporter.setEnv({
-        listfiles = listfiles,
-        isfolder = isfolder,
-        readfile = readfile,
-        sethiddenproperty = getFn("sethiddenproperty"),
-        gethiddenproperty = getFn("gethiddenproperty"),
-        hookmetamethod = getFn("hookmetamethod"),
-        getnamecallmethod = getFn("getnamecallmethod"),
-        checkcaller = getFn("checkcaller"),
-        newcclosure = getFn("newcclosure"),
-        hookfunction = getFn("hookfunction"),
-        getrenv = getFn("getrenv"),
-        getgenv = getFn("getgenv"),
-        writefile = writefile,
-        getcustomasset = getFn("getcustomasset") or getFn("getsynasset"),
-        delfile = getFn("delfile"),
-        setscriptable = getFn("setscriptable"),
-        isscriptable = getFn("isscriptable"),
-        setthreadidentity = getFn("setthreadidentity") or getFn("set_thread_identity") or getFn("setidentity") or getFn("setthreadcontext") or getFn("set_thread_context"),
-        getthreadidentity = getFn("getthreadidentity") or getFn("get_thread_identity") or getFn("getidentity") or getFn("getthreadcontext") or getFn("get_thread_context"),
-    })
-end)
-PlaceKit.Access = (function()
-    local A = {}
-    local HttpService = game:GetService("HttpService")
-    local Players = game:GetService("Players")
-    local LP = Players.LocalPlayer
-    local API_KEY = "AIzaSyDMmfvDNCXCRm6kxoALt-kIrJA_bFFHvWQ"
-    local PROJECT = "cr-community-31ae1"
-    local AUTH_URL = "https://identitytoolkit.googleapis.com/v1/accounts:signUp?key=" .. API_KEY
-    local TOKEN_URL = "https://securetoken.googleapis.com/v1/token?key=" .. API_KEY
-    local DOCS = "https://firestore.googleapis.com/v1/projects/" .. PROJECT .. "/databases/(default)/documents/"
-    local USERS_URL = DOCS .. "rbxl_users/"
-    local DEVICES_URL = DOCS .. "rbxl_device_limits/"
-    local DEFAULT_LIMIT = 3
-    local WINDOW = 24 * 60 * 60
-    local POLL_USER = 10
-    local POLL_DEVICE = 40
-    local POLL_FAST = 2
-    local POLL_DEVICE_FAST = 10
-    local DATA_DIR = "ZADataStorage/CopyMapData"
-    local AUTH_FILE = DATA_DIR .. "/cm_auth.json"
-    local DEV_FILE = DATA_DIR .. "/cm_device.json"
-    local U = { windowStarted = 0, importCount = 0, dailyLimit = DEFAULT_LIMIT, premium = false, premiumUntil = 0,
-                blacklisted = false, blacklistUntil = 0, blacklistReason = "" }
-    local D = { windowStarted = 0, importCount = 0 }
-    local S = { cloudReady = false, userLoaded = false, error = nil }
-    local auth = { idToken = "", refreshToken = "", expiresAt = 0 }
-    local serverOffset = 0
-    local listeners = {}
-    local started = false
-    local busyLock = false
-    local writeGen = 0
-    local function fileRead(path)
-        local rf = getFn("readfile")
-        if not rf then return nil end
-        local ok, data = pcall(rf, path)
-        if ok and type(data) == "string" and data ~= "" then return data end
-        return nil
-    end
-    local function ensureDir()
-        local mf, isf = getFn("makefolder"), getFn("isfolder")
-        if not mf then return end
-        for _, d in ipairs({ "ZADataStorage", DATA_DIR }) do
-            local exists = false
-            if isf then pcall(function() exists = isf(d) == true end) end
-            if not exists then pcall(mf, d) end
-        end
-    end
-    local function fileWrite(path, data)
-        local wf = getFn("writefile")
-        if not wf then return false end
-        ensureDir()
-        return pcall(wf, path, data)
-    end
-    local MONTHS = { Jan = 1, Feb = 2, Mar = 3, Apr = 4, May = 5, Jun = 6, Jul = 7, Aug = 8, Sep = 9, Oct = 10, Nov = 11, Dec = 12 }
-    local function parseHttpDate(s)
-        local d, mon, y, h, mi, sc = tostring(s or ""):match("%a+, (%d+) (%a+) (%d+) (%d+):(%d+):(%d+)")
-        if not d then return nil end
-        local m = MONTHS[mon]
-        if not m then return nil end
-        d, y, h, mi, sc = tonumber(d), tonumber(y), tonumber(h), tonumber(mi), tonumber(sc)
-        if m <= 2 then y = y - 1 end
-        local era = math.floor(y / 400)
-        local yoe = y - era * 400
-        local mp = (m + 9) % 12
-        local doy = math.floor((153 * mp + 2) / 5) + d - 1
-        local doe = yoe * 365 + math.floor(yoe / 4) - math.floor(yoe / 100) + doy
-        local days = era * 146097 + doe - 719468
-        return days * 86400 + h * 3600 + mi * 60 + sc
-    end
-    local function nowS() return os.time() + serverOffset end
-    A.now = nowS
-    local function noteServerTime(res)
-        local hd = res and (res.Headers or res.headers)
-        if type(hd) ~= "table" then return end
-        for k, v in pairs(hd) do
-            if tostring(k):lower() == "date" then
-                local t = parseHttpDate(v)
-                if t then serverOffset = t - os.time() end
+    local total = model.count
+    local done = 0
+    local function visit(idx)
+        S.pace()
+        local cls = nodeClass[idx]
+        if not cls then return end
+        local cname = cls.name
+        local liveP = resolveParent(idx)
+        if not liveP then return end
+        if dropClass(opts, cname, liveP == Workspace and rootOverride == nil) then return end
+        if PROTECTED_CLASSES[cname] then
+            local existing = serviceInstance(cname, false)
+            if existing then
+                instByNode[idx] = existing
+                refMap[idx - 1] = existing
+                local ks = kidsOf[idx]
+                if ks then for _, c in ipairs(ks) do visit(c) end end
                 return
             end
         end
-    end
-    local function httpRaw(options)
-        local req = getFn("request") or getFn("http_request")
-        if not req then
-            local synT
-            pcall(function() synT = ENV.syn end)
-            if type(synT) == "table" then req = synT.request end
+        local inst, mode = makeNode(ctx, cname, liveP)
+        if not inst then return end
+        if mode == "new" then stats.created = stats.created + 1
+        elseif mode == "merged" then stats.merged = stats.merged + 1
+        elseif mode == "placeholder" then stats.placeholders = stats.placeholders + 1 end
+        instByNode[idx] = inst
+        refMap[idx - 1] = inst
+        local ci = S.classInfo(ctx, cname, inst)
+        ciByNode[idx] = ci
+        local localIdx = 0
+        for r = 1, cls.count do
+            if cls.refs[r] + 1 == idx then localIdx = r - 1; break end
         end
-        if type(req) ~= "function" then return nil, "HTTP request API tidak tersedia", 0 end
-        local ok, res = pcall(req, options)
-        if not ok or type(res) ~= "table" then return nil, tostring(res or "HTTP gagal"), 0 end
-        noteServerTime(res)
-        local code = tonumber(res.StatusCode or res.status_code or res.Status) or 0
-        if code < 200 or code >= 300 then
-            local body = tostring(res.Body or res.body or ""):gsub("[%s\n]+", " ")
-            return nil, "HTTP " .. code .. " " .. body:sub(1, 200), code
-        end
-        return res, nil, code
-    end
-    local function jdecode(body)
-        local ok, d = pcall(function() return HttpService:JSONDecode(body) end)
-        if ok and type(d) == "table" then return d end
-        return nil
-    end
-    local function saveAuth()
-        fileWrite(AUTH_FILE, HttpService:JSONEncode({ idToken = auth.idToken, refreshToken = auth.refreshToken, expiresAt = auth.expiresAt }))
-    end
-    local function loadAuth()
-        local raw = fileRead(AUTH_FILE)
-        local d = raw and jdecode(raw)
-        if d then
-            auth.idToken = tostring(d.idToken or "")
-            auth.refreshToken = tostring(d.refreshToken or "")
-            auth.expiresAt = tonumber(d.expiresAt) or 0
-        end
-    end
-    local function signIn()
-        local res, err = httpRaw({ Url = AUTH_URL, Method = "POST", Headers = { ["Content-Type"] = "application/json" },
-            Body = HttpService:JSONEncode({ returnSecureToken = true }) })
-        if not res then return false, err end
-        local d = jdecode(res.Body or res.body or "")
-        if not d or not d.idToken then return false, "auth tidak valid" end
-        auth.idToken = tostring(d.idToken)
-        auth.refreshToken = tostring(d.refreshToken or "")
-        auth.expiresAt = nowS() + (tonumber(d.expiresIn) or 3600) - 60
-        saveAuth()
-        return true
-    end
-    local function refreshAuth()
-        if auth.refreshToken == "" then return signIn() end
-        local res = httpRaw({ Url = TOKEN_URL, Method = "POST", Headers = { ["Content-Type"] = "application/x-www-form-urlencoded" },
-            Body = "grant_type=refresh_token&refresh_token=" .. HttpService:UrlEncode(auth.refreshToken) })
-        local d = res and jdecode(res.Body or res.body or "")
-        if not d or not d.id_token then return signIn() end
-        auth.idToken = tostring(d.id_token)
-        auth.refreshToken = tostring(d.refresh_token or auth.refreshToken)
-        auth.expiresAt = nowS() + (tonumber(d.expires_in) or 3600) - 60
-        saveAuth()
-        return true
-    end
-    local function ensureAuth(force)
-        if not force and auth.idToken ~= "" and auth.expiresAt > nowS() then return true end
-        return refreshAuth()
-    end
-    local function fsRequest(method, url, body)
-        local ok, aerr = ensureAuth(false)
-        if not ok then return nil, aerr or "auth gagal", 0 end
-        local function go()
-            return httpRaw({ Url = url, Method = method,
-                Headers = { ["Content-Type"] = "application/json", ["Authorization"] = "Bearer " .. auth.idToken },
-                Body = body })
-        end
-        local res, err, code = go()
-        if not res and code == 401 then
-            if ensureAuth(true) then res, err, code = go() end
-        end
-        return res, err, code
-    end
-    local function fRead(fields, key, kind)
-        local f = fields and fields[key]
-        if type(f) ~= "table" then return nil end
-        if kind == "string" then return f.stringValue end
-        if kind == "bool" then return f.booleanValue == true end
-        return tonumber(f.integerValue or f.doubleValue)
-    end
-    local function fEnc(v)
-        if type(v) == "boolean" then return { booleanValue = v } end
-        if type(v) == "number" then return { integerValue = tostring(math.floor(v)) } end
-        return { stringValue = tostring(v) }
-    end
-    local function patch(baseUrl, id, values)
-        local fields, keys = {}, {}
-        for k, v in pairs(values) do fields[k] = fEnc(v); keys[#keys + 1] = k end
-        table.sort(keys)
-        local url = baseUrl .. id .. "?key=" .. API_KEY
-        for _, k in ipairs(keys) do url = url .. "&updateMask.fieldPaths=" .. k end
-        local res, err = fsRequest("PATCH", url, HttpService:JSONEncode({ fields = fields }))
-        return res ~= nil, err
-    end
-    local function getDoc(baseUrl, id)
-        local res, err, code = fsRequest("GET", baseUrl .. id .. "?key=" .. API_KEY)
-        if not res then
-            if code == 404 then return nil, "NOT_FOUND" end
-            return nil, err or "gagal"
-        end
-        local d = jdecode(res.Body or res.body or "")
-        if not d then return nil, "respons tidak valid" end
-        return d.fields or {}
-    end
-    local devIdCache, devWeak = nil, false
-    local function mul32(a, b)
-        local hi = math.floor(b / 65536)
-        local lo = b % 65536
-        return (((a * hi) % 4294967296) * 65536 + a * lo) % 4294967296
-    end
-    local function hash32(s, seed)
-        local h = seed
-        for i = 1, #s do
-            h = bit32.bxor(h, string.byte(s, i))
-            h = mul32(h, 16777619)
-        end
-        return h
-    end
-    local function hashHex(s)
-        local seeds = { 2166136261, 84696351, 3735928559, 305419896 }
-        local out = {}
-        for _, sd in ipairs(seeds) do out[#out + 1] = string.format("%08x", hash32(s .. "|cm", sd)) end
-        return table.concat(out)
-    end
-    function A.deviceId()
-        if devIdCache then return devIdCache end
-        local parts = {}
-        local gh = getFn("gethwid")
-        if gh then
-            local ok, v = pcall(gh)
-            if ok and type(v) == "string" and v ~= "" then parts[#parts + 1] = "hw:" .. v end
-        end
-        pcall(function()
-            local v = game:GetService("RbxAnalyticsService"):GetClientId()
-            if type(v) == "string" and v ~= "" then parts[#parts + 1] = "cl:" .. v end
-        end)
-        local raw
-        if #parts > 0 then
-            raw = table.concat(parts, "|")
-        else
-            devWeak = true
-            raw = fileRead(DEV_FILE)
-            if not raw then
-                raw = HttpService:GenerateGUID(false) .. tostring(os.time())
-                fileWrite(DEV_FILE, raw)
-            end
-        end
-        devIdCache = hashHex(raw)
-        return devIdCache
-    end
-    function A.deviceWeak() A.deviceId(); return devWeak end
-    local function premiumActive()
-        if not U.premium then return false end
-        if U.premiumUntil > 0 and U.premiumUntil <= nowS() then return false end
-        return true
-    end
-    local function blacklistActive()
-        if not U.blacklisted then return false end
-        if U.blacklistUntil > 0 and U.blacklistUntil <= nowS() then return false end
-        return true
-    end
-    local function windowRemaining(ws)
-        if ws <= 0 then return 0 end
-        return math.max(0, ws + WINDOW - nowS())
-    end
-    local function usedIn(ws, cnt)
-        if ws > 0 and windowRemaining(ws) > 0 then return cnt end
-        return 0
-    end
-    local function limitNow() return math.max(1, math.floor(U.dailyLimit or DEFAULT_LIMIT)) end
-    function A.snapshot()
-        local premium, bl = premiumActive(), blacklistActive()
-        local limit = limitNow()
-        local uUsed = usedIn(U.windowStarted, U.importCount)
-        local dUsed = usedIn(D.windowStarted, D.importCount)
-        local used = math.max(uUsed, dUsed)
-        local locked = (not premium) and (not bl) and used >= limit
-        local remaining = 0
-        if locked then
-            if uUsed >= limit then remaining = math.max(remaining, windowRemaining(U.windowStarted)) end
-            if dUsed >= limit then remaining = math.max(remaining, windowRemaining(D.windowStarted)) end
-        end
-        return {
-            status = bl and "blacklist" or (premium and "premium" or "free"),
-            premium = premium, blacklisted = bl, locked = locked,
-            used = math.min(used, limit), limit = limit, left = math.max(0, limit - used),
-            remaining = remaining,
-            premiumUntil = U.premiumUntil, blacklistUntil = U.blacklistUntil,
-            blacklistRemaining = (bl and U.blacklistUntil > 0) and math.max(0, U.blacklistUntil - nowS()) or 0,
-            blacklistReason = tostring(U.blacklistReason or ""),
-            premiumRemaining = (premium and U.premiumUntil > 0) and math.max(0, U.premiumUntil - nowS()) or 0,
-            cloudReady = S.cloudReady, error = S.error,
-        }
-    end
-    function A.clock(sec)
-        sec = math.max(0, math.floor(tonumber(sec) or 0))
-        return string.format("%02d:%02d:%02d", math.floor(sec / 3600), math.floor((sec % 3600) / 60), sec % 60)
-    end
-    function A.onChange(fn) listeners[#listeners + 1] = fn end
-    local function fire()
-        for _, fn in ipairs(listeners) do task.spawn(function() pcall(fn) end) end
-    end
-    local evListeners, fastCheck, needDevice = {}, nil, false
-    function A.onEvent(fn) evListeners[#evListeners + 1] = fn end
-    function A.setFastCheck(fn) fastCheck = fn end
-    local function emit(ev)
-        for _, fn in ipairs(evListeners) do task.spawn(function() pcall(fn, ev) end) end
-    end
-    local function userBase()
-        return {
-            userId = tostring(LP.UserId), username = tostring(LP.Name), displayName = tostring(LP.DisplayName),
-            lastSeen = nowS(), deviceId = A.deviceId(),
-        }
-    end
-    local function applyUser(f)
-        local prevLimit, prevCount = U.dailyLimit, U.importCount
-        local prevBl, prevPremium = blacklistActive(), premiumActive()
-        U.windowStarted = math.max(0, fRead(f, "windowStarted") or 0)
-        U.importCount = math.max(0, fRead(f, "importCount") or 0)
-        U.dailyLimit = math.max(1, fRead(f, "dailyLimit") or DEFAULT_LIMIT)
-        U.premium = fRead(f, "premium", "bool") == true
-        U.premiumUntil = fRead(f, "premiumUntil") or 0
-        U.blacklisted = fRead(f, "blacklisted", "bool") == true
-        U.blacklistUntil = fRead(f, "blacklistUntil") or 0
-        U.blacklistReason = fRead(f, "blacklistReason", "string") or ""
-        if S.userLoaded then
-            if U.dailyLimit > prevLimit then
-                emit({kind = "limit", added = U.dailyLimit - prevLimit, total = U.dailyLimit})
-            elseif U.dailyLimit < prevLimit or U.importCount < prevCount then
-                needDevice = true
-                emit({kind = "reset", total = U.dailyLimit})
-            end
-            if prevBl and not blacklistActive() then emit({kind = "unblacklist"}) end
-            if (not prevPremium) and premiumActive() then emit({kind = "premium"}) end
-        end
-    end
-    local function syncUser()
-        local id = tostring(LP.UserId)
-        local g = writeGen
-        local f, err = getDoc(USERS_URL, id)
-        if f and g ~= writeGen then return true end
-        if not f then
-            if err ~= "NOT_FOUND" then return false, err end
-            local ok, cerr = patch(USERS_URL, id, userBase())
-            if not ok then return false, cerr end
-            U.windowStarted, U.importCount = 0, 0
-            return true
-        end
-        applyUser(f)
-        return true
-    end
-    local function syncDevice()
-        local id = A.deviceId()
-        local g = writeGen
-        local f, err = getDoc(DEVICES_URL, id)
-        if f and g ~= writeGen then return true end
-        if not f then
-            if err ~= "NOT_FOUND" then return false, err end
-            local ok, cerr = patch(DEVICES_URL, id, { deviceId = id, userId = tostring(LP.UserId), username = tostring(LP.Name), lastSeen = nowS(), windowStarted = 0, importCount = 0 })
-            if not ok then return false, cerr end
-            D.windowStarted, D.importCount = 0, 0
-            return true
-        end
-        D.windowStarted = math.max(0, fRead(f, "windowStarted") or 0)
-        D.importCount = math.max(0, fRead(f, "importCount") or 0)
-        return true
-    end
-    function A.sync(includeDevice)
-        local ok, err = syncUser()
-        if needDevice then includeDevice, needDevice = true, false end
-        if ok and includeDevice ~= false then ok, err = syncDevice() end
-        if ok then
-            S.cloudReady, S.userLoaded, S.error = true, true, nil
-        else
-            S.cloudReady, S.error = false, tostring(err or "gagal")
-        end
-        fire()
-        return ok, err
-    end
-    local function reserveInner()
-        if busyLock then return false, "offline", "sibuk" end
-        busyLock = true
-        writeGen += 1
-        local function done(...) busyLock = false; writeGen += 1; return ... end
-        local ok, err = A.sync(true)
-        if not ok then return done(false, "offline", err) end
-        if blacklistActive() then return done(false, "blacklist") end
-        if premiumActive() then
-            task.spawn(function() patch(USERS_URL, tostring(LP.UserId), { lastSeen = nowS(), deviceId = A.deviceId() }) end)
-            return done(true)
-        end
-        local uid, did = tostring(LP.UserId), A.deviceId()
-        if U.windowStarted > 0 and windowRemaining(U.windowStarted) <= 0 then
-            local okR = patch(USERS_URL, uid, { windowStarted = 0, importCount = 0 })
-            if not okR then return done(false, "offline", "reset user gagal") end
-            U.windowStarted, U.importCount = 0, 0
-        end
-        if D.windowStarted > 0 and windowRemaining(D.windowStarted) <= 0 then
-            local okR = patch(DEVICES_URL, did, { windowStarted = 0, importCount = 0 })
-            if not okR then return done(false, "offline", "reset device gagal") end
-            D.windowStarted, D.importCount = 0, 0
-        end
-        local limit = limitNow()
-        if math.max(U.importCount, D.importCount) >= limit then
-            fire()
-            return done(false, "locked")
-        end
-        local now = nowS()
-        local uWs = (U.windowStarted > 0) and U.windowStarted or now
-        local dWs = (D.windowStarted > 0) and D.windowStarted or now
-        local uCnt, dCnt = U.importCount + 1, D.importCount + 1
-        local okD, eD = patch(DEVICES_URL, did, { deviceId = did, userId = uid, username = tostring(LP.Name), lastSeen = now, windowStarted = dWs, importCount = dCnt })
-        if not okD then return done(false, "offline", eD) end
-        local vals = userBase()
-        vals.windowStarted, vals.importCount, vals.lastSeen = uWs, uCnt, now
-        local okU, eU = patch(USERS_URL, uid, vals)
-        if not okU then
-            patch(DEVICES_URL, did, { importCount = D.importCount, lastSeen = now })
-            return done(false, "offline", eU)
-        end
-        U.windowStarted, U.importCount = uWs, uCnt
-        D.windowStarted, D.importCount = dWs, dCnt
-        fire()
-        return done(true)
-    end
-    function A.reserve()
-        local ok, r1, r2, r3 = pcall(reserveInner)
-        if not ok then
-            busyLock = false
-            return false, "offline", tostring(r1)
-        end
-        return r1, r2, r3
-    end
-    function A.refund()
-        if premiumActive() then return true end
-        writeGen += 1
-        local uid, did = tostring(LP.UserId), A.deviceId()
-        if U.importCount > 0 then
-            if patch(USERS_URL, uid, { importCount = U.importCount - 1, lastSeen = nowS() }) then U.importCount = U.importCount - 1 end
-        end
-        if D.importCount > 0 then
-            if patch(DEVICES_URL, did, { importCount = D.importCount - 1, lastSeen = nowS() }) then D.importCount = D.importCount - 1 end
-        end
-        writeGen += 1
-        fire()
-        return true
-    end
-    function A.start()
-        if started then return end
-        started = true
-        loadAuth()
-        task.spawn(function()
-            A.sync(true)
-            local lastUser, lastDev = os.clock(), os.clock()
-            while true do
-                task.wait(0.5)
-                local fast = false
-                if fastCheck then
-                    local okf, v = pcall(fastCheck)
-                    fast = (okf and v == true)
-                end
-                local now = os.clock()
-                if now - lastUser >= (fast and POLL_FAST or POLL_USER) then
-                    lastUser = now
-                    local withDev = (now - lastDev) >= (fast and POLL_DEVICE_FAST or POLL_DEVICE)
-                    if withDev then lastDev = now end
-                    if not busyLock then pcall(A.sync, withDev) end
+        local cols = colsByClass[cls.id]
+        if cols then
+            local names, kinds, vals, n = {}, {}, {}, 0
+            for _, col in ipairs(cols) do
+                if col.get then
+                    local okv, v = pcall(col.get, localIdx)
+                    if okv and v ~= nil then
+                        n = n + 1
+                        names[n] = col.name
+                        kinds[n] = S.binTypeNames[col.tid] or "String"
+                        vals[n] = v
+                    end
                 end
             end
-        end)
+            if n > 0 then
+                inst = S.applyProps(ctx, inst, ci, names, kinds, vals, n, false, false)
+                instByNode[idx] = inst
+                refMap[idx - 1] = inst
+            end
+        end
+        postParts(ctx, inst, ci)
+        pcall(function() inst.Parent = liveP end)
+        done = done + 1
+        if done % 250 == 0 then
+            progress("import", 0.1 + 0.65 * (done / math.max(1, total)), format("Memuat %d / %d", done, total))
+        end
+        local ks = kidsOf[idx]
+        if ks then
+            for _, c in ipairs(ks) do visit(c) end
+        end
     end
-    return A
+    for _, r in ipairs(model.roots) do visit(r) end
+    return true
+end
+local function runXml(ctx, data, targetParent, rootOverride, stats)
+    local opts = ctx.opts
+    local nodes = {}
+    local refMap = {}
+    ctx.refMap = refMap
+    local totalEst = 1
+    local okWalk, errWalk = pcall(S.xmlWalk, data, {
+        sharedStrings = function(map) ctx.sharedStrings = map end,
+        item = function(className, ref, parentIdx, pn, pk, pv, np)
+            local liveP
+            if parentIdx == 0 then
+                if rootOverride then liveP = targetParent
+                else liveP = serviceInstance(className, true) end
+            else
+                local pnNode = nodes[parentIdx]
+                liveP = pnNode and pnNode.inst
+            end
+            if not liveP then return nil end
+            if dropClass(opts, className, liveP == Workspace and rootOverride == nil) then return nil end
+            if PROTECTED_CLASSES[className] then
+                local existing = serviceInstance(className, false)
+                if existing then
+                    local rec = {inst = existing, className = className}
+                    nodes[#nodes + 1] = rec
+                    if ref then refMap[ref] = existing end
+                    return #nodes
+                end
+            end
+            local inst, mode = makeNode(ctx, className, liveP)
+            if not inst then return nil end
+            if mode == "new" then stats.created = stats.created + 1
+            elseif mode == "merged" then stats.merged = stats.merged + 1
+            elseif mode == "placeholder" then stats.placeholders = stats.placeholders + 1 end
+            if ref then refMap[ref] = inst end
+            local ci = S.classInfo(ctx, className, inst)
+            if np > 0 then
+                inst = S.applyProps(ctx, inst, ci, pn, pk, pv, np, true, false)
+                if ref then refMap[ref] = inst end
+            end
+            postParts(ctx, inst, ci)
+            pcall(function() inst.Parent = liveP end)
+            local rec = {inst = inst, className = className}
+            nodes[#nodes + 1] = rec
+            if #nodes % 250 == 0 then
+                progress("import", 0.1 + 0.65 * (math.min(#nodes, 5000) / 5000), format("Memuat %d objek", #nodes))
+            end
+            return #nodes
+        end,
+    })
+    if not okWalk then return false, tostring(errWalk) end
+    return true
+end
+function S.run(spec, opts, callbacks)
+    opts = opts or {}
+    callbacks = callbacks or {}
+    local ctx = S.newCtx(opts)
+    local startClock = clock()
+    local state = {
+        stage = "init", pct = 0, detail = "",
+        stats = ctx.stats, failList = ctx.failList,
+        placeholdersByClass = ctx.placeholdersByClass,
+        elapsed = 0, cancelled = false, err = nil,
+    }
+    sess = {
+        sliceStart = clock(),
+        budget = opts.YieldBudget or 0.025,
+        cancel = callbacks.cancel,
+        yield = callbacks.yield,
+        report = function()
+            state.elapsed = clock() - startClock
+            if callbacks.progress then pcall(callbacks.progress, state) end
+        end,
+    }
+    local function finish(ok, err)
+        state.elapsed = clock() - startClock
+        state.err = err
+        state.cancelled = (err == CANCEL)
+        if callbacks.progress then pcall(callbacks.progress, state) end
+        sess = nil
+        return state
+    end
+    local okMain, mainErr = pcall(function()
+        ctx.sl = (opts.StudioLite ~= false) and S.detectSL() or false
+        if ctx.sl and S.installHooks then
+            pcall(S.installHooks)
+        end
+        local targetParent = opts.TargetParent or Workspace
+        local rootOverride = opts.RootOverride
+        progress("parse", 0.05, "Membaca struktur file")
+        local okExec
+        if spec.kind == "binary" then
+            local model = spec.model or S.binLoad(spec.bin)
+            if opts.NativeBatch ~= false then
+                local covered, bErr = runBinNativeBatch(ctx, model, targetParent, rootOverride, ctx.stats)
+                if not covered then
+                    okExec, mainErr = runBinFallback(ctx, model, targetParent, rootOverride, ctx.stats)
+                else
+                    okExec = true
+                end
+            else
+                okExec, mainErr = runBinFallback(ctx, model, targetParent, rootOverride, ctx.stats)
+            end
+        elseif spec.kind == "xml" then
+            okExec, mainErr = runXml(ctx, spec.data, targetParent, rootOverride, ctx.stats)
+        else
+            error("Format file tidak didukung", 0)
+        end
+        if not okExec then error(mainErr or "Gagal memproses file", 0) end
+        progress("wire", 0.8, "Menghubungkan referensi")
+        wireRefsAndShared(ctx)
+        if ctx.sl and S.phaseAssets then
+            progress("assets", 0.86, "Memuat aset ke Studio Lite")
+            pcall(S.phaseAssets, ctx, function(d, t)
+                progress("assets", 0.86 + 0.06 * (d / math.max(1, t)), format("Aset %d / %d", d, t))
+            end)
+        end
+        if #ctx.scriptQ > 0 and S.phaseScripts then
+            progress("scripts", 0.92, "Menyiapkan script")
+            pcall(S.phaseScripts, ctx, function(d, t)
+                progress("scripts", 0.92 + 0.05 * (d / math.max(1, t)), format("Script %d / %d", d, t))
+            end)
+        end
+        progress("restore", 0.98, "Memulihkan part")
+        restoreParts(ctx)
+        progress("done", 1, "Selesai")
+    end)
+    if not okMain then
+        return finish(false, mainErr)
+    end
+    return finish(true, nil)
+end
+end
+do
+local pcall, type, ipairs, pairs, tostring = pcall, type, ipairs, pairs, tostring
+local sub, lower, find, match, format = string.sub, string.lower, string.find, string.match, string.format
+local sort, concat = table.sort, table.concat
+local floor = math.floor
+local X = {}
+S.X = X
+local ENV_KEYS = {
+    "readfile", "writefile", "appendfile", "isfile", "isfolder", "makefolder", "listfiles", "delfile",
+    "getcustomasset", "getsynasset", "sethiddenproperty", "gethiddenproperty", "setscriptable",
+    "getthreadidentity", "get_thread_identity", "getidentity", "setthreadidentity", "set_thread_identity", "setidentity",
+    "getgenv", "getrenv", "gethui", "cloneref", "hookmetamethod", "hookfunction", "getnamecallmethod",
+    "checkcaller", "newcclosure", "getcallingscript", "decompile", "getscriptbytecode", "getgc", "getupvalues", "iscclosure",
+}
+function S.setEnv(tbl)
+    if type(tbl) ~= "table" then return end
+    for _, k in ipairs(ENV_KEYS) do
+        if tbl[k] ~= nil then X[k] = tbl[k] end
+    end
+end
+do
+    local g
+    pcall(function() if type(getgenv) == "function" then g = getgenv() end end)
+    for _, k in ipairs(ENV_KEYS) do
+        local v
+        if type(g) == "table" then v = g[k] end
+        if v == nil then v = _G[k] end
+        if v ~= nil then X[k] = v end
+    end
+end
+local function xfn(name)
+    if X[name] ~= nil then return X[name] end
+    local g
+    pcall(function() if type(getgenv) == "function" then g = getgenv() end end)
+    if type(g) == "table" and g[name] ~= nil then return g[name] end
+    return _G[name]
+end
+local function norm(p)
+    p = tostring(p or ""):gsub("\\", "/")
+    while find(p, "//", 1, true) do p = p:gsub("//", "/") end
+    if #p > 1 and sub(p, -1) == "/" then p = sub(p, 1, -2) end
+    return p
+end
+local function isAbs(p) return sub(p, 1, 1) == "/" end
+local function join(dir, name)
+    dir = norm(dir)
+    if dir == "" or dir == "." then return name end
+    return dir .. "/" .. name
+end
+local function extOf(path)
+    local b = match(path, "([^/]+)$") or path
+    local e = match(b, "(%.[^%.]+)$")
+    return e and lower(e) or ""
+end
+local function baseOf(path)
+    return match(path, "([^/]+)$") or path
+end
+local function isSupported(path)
+    local e = extOf(path)
+    return e == ".rbxl" or e == ".rbxm" or e == ".rbxlx" or e == ".rbxmx"
+end
+local function safeIsFile(path)
+    local fn = xfn("isfile")
+    if type(fn) ~= "function" then return nil end
+    local ok, r = pcall(fn, path)
+    return ok and (r == true) or false
+end
+local function safeIsFolder(path)
+    local fn = xfn("isfolder")
+    if type(fn) ~= "function" then return nil end
+    local ok, r = pcall(fn, path)
+    return ok and (r == true) or false
+end
+local function safeList(dir)
+    local fn = xfn("listfiles")
+    if type(fn) ~= "function" then return nil end
+    local ok, r = pcall(fn, dir)
+    if ok and type(r) == "table" then return r end
+    return nil
+end
+local function safeRead(path)
+    local fn = xfn("readfile")
+    if type(fn) ~= "function" then return nil, "readfile tidak tersedia" end
+    local ok, r = pcall(fn, path)
+    if not ok then return nil, tostring(r) end
+    if type(r) ~= "string" then return nil, "hasil readfile bukan string" end
+    return r, nil
+end
+local DEFAULT_DIRS = {
+    "ZADataStorage/Copy Map",
+    "ZADataStorage/RBXM",
+    "Delta/Workspace",
+    "delta/workspace",
+    "workspace",
+    "Workspace",
+    "RBXM_Generator",
+    "/sdcard/Delta/Workspace",
+    "/sdcard/delta/workspace",
+    "/sdcard/Android/Delta/Workspace",
+    "/sdcard/Download",
+    "/sdcard/Downloads",
+}
+local function candidateDirs(extraDirs)
+    local out, seen = {}, {}
+    local function add(d)
+        if type(d) ~= "string" or d == "" then return end
+        local n = norm(d)
+        local k = lower(n)
+        if not seen[k] then
+            seen[k] = true
+            out[#out + 1] = n
+        end
+    end
+    if type(extraDirs) == "table" then
+        for _, d in ipairs(extraDirs) do add(d) end
+    end
+    for _, d in ipairs(DEFAULT_DIRS) do add(d) end
+    return out
+end
+function S.scanFiles(extraDirs)
+    local dirs = candidateDirs(extraDirs)
+    local found, seen = {}, {}
+    local queue = {}
+    for _, d in ipairs(dirs) do
+        if safeIsFolder(d) then queue[#queue + 1] = {path = d, depth = 0} end
+    end
+    local qi, visited = 1, 0
+    while queue[qi] and visited < 120 do
+        local cur = queue[qi]; qi = qi + 1
+        visited = visited + 1
+        local entries = safeList(cur.path)
+        if entries then
+            for _, raw in ipairs(entries) do
+                local p = norm(raw)
+                if not isAbs(p) and not find(p, "/", 1, true) then
+                    p = join(cur.path, p)
+                end
+                local kl = lower(p)
+                if not seen[kl] then
+                    if isSupported(p) then
+                        seen[kl] = true
+                        found[#found + 1] = {path = p, name = baseOf(p), ext = extOf(p)}
+                    elseif cur.depth < 2 and safeIsFolder(p) then
+                        seen[kl] = true
+                        queue[#queue + 1] = {path = p, depth = cur.depth + 1}
+                    end
+                end
+            end
+        end
+        if visited % 15 == 0 then task.wait() end
+    end
+    sort(found, function(a, b) return lower(a.name) < lower(b.name) end)
+    return found
+end
+function S.readFile(path)
+    if type(path) ~= "string" or path == "" then return nil, "path kosong" end
+    local p = norm(path)
+    if safeIsFile(p) == false then
+        for _, d in ipairs(candidateDirs()) do
+            local alt = join(d, p)
+            if safeIsFile(alt) then p = alt; break end
+        end
+    end
+    return safeRead(p)
+end
+local function fmtSize(bytes)
+    bytes = tonumber(bytes) or 0
+    if bytes < 1024 then return format("%d B", bytes) end
+    if bytes < 1048576 then return format("%.1f KB", bytes / 1024) end
+    if bytes < 1073741824 then return format("%.1f MB", bytes / 1048576) end
+    return format("%.2f GB", bytes / 1073741824)
+end
+function S.analyze(pathOrData)
+    local data, path, err
+    if type(pathOrData) == "table" and type(pathOrData.data) == "string" then
+        data = pathOrData.data
+        path = pathOrData.path or pathOrData.name or "<memori>"
+    elseif type(pathOrData) == "string" then
+        if #pathOrData < 512 and (find(pathOrData, "/", 1, true) or find(pathOrData, "\\", 1, true) or isSupported(pathOrData)) then
+            path = pathOrData
+            data, err = S.readFile(path)
+            if not data then return {ok = false, path = path, err = err or "Gagal membaca file"} end
+        else
+            data = pathOrData
+            path = "<memori>"
+        end
+    else
+        return {ok = false, err = "Input tidak valid"}
+    end
+    local size = #data
+    if size == 0 then return {ok = false, path = path, size = 0, err = "File kosong (0 byte)"} end
+    local head = sub(data, 1, math.min(size, 512))
+    local kind = S.detectFormat(head)
+    if not kind then
+        return {ok = false, path = path, size = size, sizeText = fmtSize(size), err = "Format file bukan .rbxl/.rbxm atau .rbxlx/.rbxmx"}
+    end
+    if kind == "binary" then
+        local fb = buffer.fromstring(data)
+        local okOpen, binOrErr = pcall(S.binOpen, fb, size)
+        if not okOpen then
+            return {ok = false, path = path, kind = "binary", size = size, sizeText = fmtSize(size), err = tostring(binOrErr)}
+        end
+        local bin = binOrErr
+        local okLoad, modelOrErr = pcall(S.binLoad, bin)
+        if not okLoad then
+            return {ok = false, path = path, kind = "binary", compression = bin.compression, size = size, sizeText = fmtSize(size), err = tostring(modelOrErr)}
+        end
+        local model = modelOrErr
+        local classes, scripts, parts, totalInst = {}, 0, 0, 0
+        for _, cls in ipairs(model.classList) do
+            classes[cls.name] = (classes[cls.name] or 0) + cls.count
+            totalInst = totalInst + cls.count
+            if cls.name == "Script" or cls.name == "LocalScript" or cls.name == "ModuleScript" then
+                scripts = scripts + cls.count
+            elseif find(cls.name, "Part", 1, true) or cls.name == "UnionOperation" or cls.name == "MeshPart" then
+                parts = parts + cls.count
+            end
+        end
+        local topServices = {}
+        for _, rIdx in ipairs(model.roots) do
+            local rCls = model.nodeClass[rIdx]
+            if rCls then
+                local cnt = 1
+                local stack = {rIdx}
+                while #stack > 0 do
+                    local cur = table.remove(stack)
+                    local ks = model.kids[cur]
+                    if ks then
+                        for _, c in ipairs(ks) do
+                            cnt = cnt + 1
+                            stack[#stack + 1] = c
+                        end
+                    end
+                end
+                topServices[#topServices + 1] = {name = rCls.name, count = cnt}
+            end
+        end
+        sort(topServices, function(a, b) return a.count > b.count end)
+        return {
+            ok = true, path = path, name = baseOf(path), kind = "binary",
+            compression = bin.compression, version = bin.version,
+            size = size, sizeText = fmtSize(size),
+            instances = totalInst, scripts = scripts, parts = parts,
+            classes = classes, topServices = topServices,
+            model = model,
+        }
+    else
+        local okScan, scanOrErr = pcall(S.xmlScan, data)
+        if not okScan then
+            return {ok = false, path = path, kind = "xml", size = size, sizeText = fmtSize(size), err = tostring(scanOrErr)}
+        end
+        local sc = scanOrErr
+        local scripts, parts = 0, 0
+        for cname, cnt in pairs(sc.classes) do
+            if cname == "Script" or cname == "LocalScript" or cname == "ModuleScript" then scripts = scripts + cnt
+            elseif find(cname, "Part", 1, true) or cname == "UnionOperation" or cname == "MeshPart" then parts = parts + cnt end
+        end
+        local topServices = {}
+        for _, r in ipairs(sc.roots or {}) do
+            topServices[#topServices + 1] = {name = r.class, count = r.count}
+        end
+        sort(topServices, function(a, b) return a.count > b.count end)
+        return {
+            ok = true, path = path, name = baseOf(path), kind = "xml",
+            compression = "XML", size = size, sizeText = fmtSize(size),
+            instances = sc.total, scripts = scripts, parts = parts,
+            classes = sc.classes, topServices = topServices,
+            data = data,
+        }
+    end
+end
+function S.import(pathOrData, opts, callbacks)
+    opts = opts or {}
+    callbacks = callbacks or {}
+    local info = S.analyze(pathOrData)
+    if not info or not info.ok then
+        local errMsg = (info and info.err) or "File gagal dianalisis"
+        return {ok = false, err = errMsg, info = info}
+    end
+    local spec
+    if info.kind == "binary" then
+        spec = {kind = "binary", model = info.model}
+    else
+        spec = {kind = "xml", data = info.data}
+    end
+    local res = S.run(spec, opts, callbacks)
+    return {
+        ok = (res.err == nil and not res.cancelled),
+        cancelled = res.cancelled,
+        err = res.err,
+        elapsed = res.elapsed,
+        stats = res.stats,
+        failList = res.failList,
+        placeholdersByClass = res.placeholdersByClass,
+        info = info,
+    }
+end
+function S.formatReport(imp)
+    if not imp then return "Tidak ada hasil." end
+    local lines = {}
+    local function add(s) lines[#lines + 1] = s end
+    local info = imp.info or {}
+    add("=== RBXL IMPORT REPORT ===")
+    if info.name then
+        add(format("File: %s (%s, %s)", tostring(info.name), tostring(info.sizeText or ""), tostring(info.compression or info.kind or "")))
+    end
+    if imp.cancelled then
+        add("Status: DIBATALKAN")
+    elseif imp.ok then
+        add("Status: BERHASIL")
+    else
+        add("Status: GAGAL - " .. tostring(imp.err or "?"))
+    end
+    if imp.elapsed then
+        add(format("Waktu: %.2f detik", imp.elapsed))
+    end
+    local st = imp.stats
+    if st then
+        add(format("Objek dibuat: %d | Digabung: %d | Placeholder: %d", st.created or 0, st.merged or 0, st.placeholders or 0))
+        add(format("Properti diset: %d | Gagal: %d", st.propsSet or 0, st.propsFailed or 0))
+        add(format("Script: %d | Atribut: %d | Tag: %d", st.scripts or 0, st.attrs or 0, st.tags or 0))
+        if (st.slInjected or 0) > 0 or (st.slPlain or 0) > 0 or (st.slFailed or 0) > 0 then
+            add(format("Studio Lite: %d terinjeksi, %d polos, %d gagal", st.slInjected or 0, st.slPlain or 0, st.slFailed or 0))
+        end
+        if (st.slAnchored or 0) > 0 then
+            add(format("SL Anchor: %d part diamankan sementara", st.slAnchored or 0))
+        end
+        if (st.assetsLoaded or 0) > 0 then
+            add(format("Aset SL: %d dimuat", st.assetsLoaded or 0))
+        end
+    end
+    if imp.placeholdersByClass then
+        local phParts = {}
+        for cname, cnt in pairs(imp.placeholdersByClass) do
+            phParts[#phParts + 1] = format("%s (%d)", cname, cnt)
+        end
+        if #phParts > 0 then
+            sort(phParts)
+            add("Placeholder (Folder): " .. concat(phParts, ", "))
+        end
+    end
+    if imp.failList and #imp.failList > 0 then
+        add("--- Detail Properti Gagal ---")
+        for i = 1, math.min(#imp.failList, 15) do
+            local f = imp.failList[i]
+            add(format("• %s [x%d]: %s", f.key, f.n, f.err))
+        end
+        if #imp.failList > 15 then
+            add(format("... +%d properti lain", #imp.failList - 15))
+        end
+    end
+    return concat(lines, "\n")
+end
+end
+return S
 end)()
 return {
-    Players = Players,
-    CoreGui = CoreGui,
-    Workspace = Workspace,
-    TweenService = TweenService,
-    Player = Player,
-    PlayerGui = PlayerGui,
+    SourceBridge = SourceBridge,
     PlaceKit = PlaceKit,
     RBXLImporter = RBXLImporter,
-    SourceBridge = SourceBridge,
-    OUTPUT_DIR = OUTPUT_DIR,
-    OUTPUT_DIRS = OUTPUT_DIRS,
+    readBestScriptSource = readBestScriptSource,
+    loadEngine = loadEngine,
+    findEngine = findEngine,
 }
